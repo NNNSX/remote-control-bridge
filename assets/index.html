@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote Control Bridge · GPU 驾驶舱</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">RC</span><div><strong>Remote Control Bridge</strong><small>GPU 监控驾驶舱</small></div></div>
+    <span id="health" class="health-pill">本地服务检查中</span>
+  </header>
+  <nav class="session-strip" aria-label="已连接会话">
+    <div id="sessionList" class="session-list"></div>
+    <button id="addHost" class="add-host" type="button">＋ 连接主机</button>
+  </nav>
+  <main class="cockpit" id="workspace">
+    <div class="cockpit-heading">
+      <div class="cockpit-title"><h1 id="hostTitle">尚未连接</h1><p id="hostMeta"></p></div>
+      <div class="cockpit-actions">
+        <label class="agent-toggle" title="授权本地 Agent 使用当前 SSH 会话，包括命令和 SFTP 文件操作；可随时取消。"><input id="agentEnabled" type="checkbox" checked><span class="agent-pill"><i></i>允许 Agent</span></label>
+        <button id="refresh" class="btn secondary" type="button" disabled>刷新状态</button>
+        <button id="disconnect" class="btn danger-ghost" type="button" disabled>断开</button>
+      </div>
+    </div>
+    <div class="monitor-bar">
+      <label class="monitor-item">自动刷新<select id="refreshInterval" disabled><option value="5" selected>5 秒</option><option value="15">15 秒</option><option value="30">30 秒</option><option value="60">60 秒</option><option value="0">关闭</option></select></label>
+      <button id="pauseMonitoring" class="btn ghost" type="button" disabled>暂停监控</button>
+      <span id="lastRefresh" class="last-refresh">尚未采集</span>
+      <div id="notice" class="notice"></div>
+    </div>
+    <div id="dashboard" class="dashboard"></div>
+  </main>
+  <div id="drawerMask" class="drawer-mask"></div>
+  <aside id="connectDrawer" class="connect-drawer" aria-label="连接主机">
+    <form id="connectForm" class="connection-form">
+      <h2 class="form-title">连接远程服务器</h2>
+      <label>已保存连接<select id="savedProfile"><option value="">选择连接配置</option></select></label>
+      <div class="profile-actions"><button id="deleteProfile" class="btn ghost" type="button" disabled>删除配置</button></div>
+      <label>协议<select id="protocol" name="protocol"><option value="ssh">SSH</option></select></label>
+      <label>认证方式<select id="authMethod" name="auth_method"><option value="password" selected>密码登录</option><option value="key">SSH 密钥</option></select></label>
+      <label>主机<input id="host" name="host" autocomplete="off" placeholder="192.0.2.10" required></label>
+      <div class="field-row"><label>端口<input id="port" name="port" type="number" min="1" max="65535" value="22" required></label><label>用户名<input id="username" name="username" autocomplete="username" placeholder="remote-user" required></label></div>
+      <label id="passwordField">密码<input id="password" name="password" type="password" autocomplete="current-password"></label>
+      <label class="connection-option"><input id="saveProfile" type="checkbox" checked>保存连接配置（不含密码）</label>
+      <label class="connection-option"><input id="connectAgentEnabled" type="checkbox" checked>建连时允许本地 Agent</label>
+      <div class="commands"><button id="connect" class="btn primary" type="submit">连接并读取状态</button><button id="closeDrawer" class="btn ghost drawer-close" type="button">取消</button></div>
+      <div id="connectNotice" class="connect-notice" role="status" aria-live="polite"></div>
+    </form>
+    <div class="connection-note">密码只用于本次 SSH 握手，不会写入配置、日志或磁盘。支持同时连接多台主机，在顶部胶囊条切换。</div>
+  </aside>
+  <script src="/app.js"></script>
+</body>
+</html>

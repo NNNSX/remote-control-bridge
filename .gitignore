@@ -1,0 +1,14 @@
+# Machine-local runtime state — never commit, never publish.
+# Contains session keys (sessiond.key), auth grants (control_grants.json),
+# known_hosts, logs, and transfer records.
+node-data/
+# Default data dir when running `npm run sessiond` without --data-dir.
+data/
+
+# Installed dependencies — restore with `npm install` in node/
+node/node_modules/
+
+# Logs and OS noise
+*.log
+.DS_Store
+Thumbs.db
