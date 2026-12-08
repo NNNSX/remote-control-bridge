@@ -2,9 +2,28 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A loopback-only bridge that gives local AI agents (Codex/Qoder skills and similar CLI agents) **controlled, auditable access to a remote SSH server**: host monitoring, remote command jobs, and file upload/download — without ever letting the agent open its own SSH connection or see a password.
+> **The missing trust boundary between local AI agents and your SSH servers.**
 
-The bridge owns the SSH session. The agent talks to a local HTTP API; the server enforces authorization, path confinement, and output bounds.
+Giving a CLI coding agent access to a remote GPU or dev server usually forces an ugly choice: hand the agent your SSH keys and hope nothing goes sideways, or copy-paste logs and commands by hand all day.
+
+**Remote Control Bridge** separates who holds credentials from who runs tasks. *You* connect to your servers in a local browser cockpit and flip a per-host Agent switch; your local agent (Codex, Qoder, or any CLI skill) talks only to a constrained loopback HTTP API via a single bundled client — with enforced authorization, path confinement, bounded output, fast resumable SFTP, and an on-demand reverse proxy for offline hosts.
+
+## Highlights
+
+- **You own the SSH session, not the agent.** Log in through the browser cockpit and authorize hosts one by one; the agent can never open its own SSH connection, never sees a password or private key, and cannot enumerate hosts you left switched off.
+- **Hardened through 27+ independent adversarial review rounds.** Separate public, internal, and agent API surfaces, strict route whitelisting, `Origin`/`Sec-Fetch-Site` CSRF guards, `HttpOnly` browser recovery cookies for session mutations, path confinement, and default-off SSH key auth — with honest boundaries documented up front.
+- **Pipelined, resumable SFTP up to ~6× faster than stock streams.** Sliding-window transfers (32 KiB × 24 in flight) reach ~6 MB/s up and ~3 MB/s down over 30–50 ms links (vs ~1 MB/s stop-and-wait), with automatic offset resume, `--dir` sync, `--verify`, stall watchdogs, and no HTTP timeout cutoff on multi-hour transfers.
+- **On-demand SOCKS5 reverse proxy for offline servers.** Pass `--proxy` on a command so an internet-isolated host can `pip install`, `git push`, or complete account logins through your local machine's network — local DNS (`socks5h`), public destinations only (SSRF-guarded), closed right after use.
+- **One loopback process, zero native addons, 1-click reconnects.** Compact head+tail CLI output prevents agent terminal freezes, deterministic exit codes (`0/1/2/130`) keep automation predictable, and opt-in Windows DPAPI (`CurrentUser`) remember-password restores dropped or restarted hosts in one cockpit click.
+
+## Trust boundary at a glance
+
+| Capability | Human (browser cockpit) | Bridge daemon (`127.0.0.1:8877`) | Local AI agent (`bridge-client.mjs`) |
+| --- | --- | --- | --- |
+| Enter / save / delete SSH passwords | Yes (opt-in Windows DPAPI) | Encrypts/decrypts via DPAPI (`CurrentUser`) on connect only | **Never** (no routes, no access to `node-data/`) |
+| Open or close SSH sessions | Yes (manual or 1-click saved reconnect) | Owns live `ssh2` transports | **Never** |
+| Toggle per-host Agent authorization | Yes (`HttpOnly` recovery-cookie gated) | Enforces scoped per-host grants | **Never** (agent-disabled hosts are hidden) |
+| Run jobs, monitor GPUs, transfer files, open `--proxy` | Monitor-only cockpit | Enforces path rules, output bounds, SSRF filter | Authorized hosts only, via bundled client |
 
 ## Architecture
 
@@ -97,6 +116,6 @@ node-data/         NOT in the repo: session keys, grants, DPAPI-encrypted saved 
 
 ## Status
 
-Production-used daily since 2026-08; hardened through multiple independent review passes covering the route whitelist, CSRF, SFTP channel pool, and transfer engine. The cockpit UI, pipelined/resumable transfers, and batch sync shipped 2026-12-07/08.
+Production-used daily since 2026-08; hardened through 27+ independent adversarial review rounds covering route whitelisting, CSRF, recovery-cookie session guards, SFTP channel pooling, transfer integrity, SSRF filtering, and DPAPI credential isolation. The cockpit UI, pipelined/resumable transfers, batch sync, SOCKS reverse proxy, and DPAPI saved-password reconnect shipped 2026-12-07/08.
 
 License: MIT.
