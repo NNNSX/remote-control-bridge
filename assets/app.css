@@ -174,3 +174,17 @@ body:not(.is-connected) .drawer-close { display: none; }
   .field-row { grid-template-columns: 1fr; }
   .notice { margin-left: 0; }
 }
+
+/* Saved-credential reconnect chips (offline hosts with a stored password) */
+.saved-hosts { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.saved-host-chip { display: inline-flex; align-items: center; border: 1px dashed var(--border, #d4d8de); border-radius: 999px; overflow: hidden; background: var(--surface, #fff); }
+.saved-host-chip .chip-reconnect { border: none; background: transparent; padding: 5px 8px 5px 12px; font: inherit; font-size: 12.5px; color: var(--ink, #1d2129); cursor: pointer; white-space: nowrap; }
+.saved-host-chip .chip-reconnect:hover { background: rgba(26, 115, 232, 0.08); }
+.saved-host-chip .chip-forget { border: none; background: transparent; padding: 5px 9px; font: inherit; font-size: 13px; color: var(--muted, #7a828e); cursor: pointer; border-left: 1px dashed var(--border, #d4d8de); }
+.saved-host-chip .chip-forget:hover { color: var(--danger, #c5221f); background: rgba(197, 34, 31, 0.07); }
+.chip-all { border: 1px dashed var(--border, #d4d8de); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 12.5px; background: transparent; color: var(--ink, #1d2129); cursor: pointer; white-space: nowrap; }
+.chip-all:hover { background: rgba(26, 115, 232, 0.08); }
+.saved-password-ui { display: flex; align-items: center; gap: 10px; margin: -6px 0 10px; }
+.saved-pill { font-size: 12.5px; color: var(--teal, #0f8a8a); border: 1px solid currentColor; border-radius: 999px; padding: 2px 10px; }
+.saved-host-chip .chip-reconnect:disabled { opacity: 0.55; cursor: wait; }
+.chip-all:disabled { opacity: 0.55; cursor: wait; }

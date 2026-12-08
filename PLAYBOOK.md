@@ -44,11 +44,11 @@ Hard limits at a glance (2026-12-08):
 ## 4. Multi-Host Routing & Restart Discipline
 
 - Always run `sessions` first; with two hosts online pass `--session <id-prefix>` explicitly on every command. Session prefixes CHANGE after any restart/reconnect — re-derive them, never reuse remembered prefixes.
-- Restarting the service drops ALL host sessions at once (passwords are never persisted) and invalidates every session id. Never restart to fix a single-host issue — check the triage table above first.
+- Restarting the service drops ALL host sessions at once (saved-password hosts reconnect in one click from the cockpit's saved-host chips or reconnect-all; session id prefixes still change) and invalidates every session id. Never restart to fix a single-host issue — check the triage table above first.
 - Approval matrix:
   - **Just do it**: read-only queries (status/ls/tail/preview/run of read-only commands), `--dry-run`, `proxy status`, `proxy close`, WMI start when `status` already confirms `stopped`.
   - **Explain impact, get approval first**: uploads/downloads that write remote/local data, overwriting existing files, `proxy open` / `run --proxy` / `submit --proxy` (opens an unauthenticated SOCKS listener on the remote loopback — close it right after), service stop/restart, remote packing/cleanup, stopping training processes.
-  - **Never**: direct `ssh`/`scp`/`sftp`, hand-written HTTP bypassing the client, reading or listing anything under `node-data/`, killing processes by name substring.
+  - **Never**: direct `ssh`/`scp`/`sftp`, hand-written HTTP bypassing the client, reading or listing anything under `node-data/`, killing processes by name substring, calling `/api/v1/credentials*` or initiating saved-password reconnects (reconnect is user-browser-only; the agent never sees or triggers stored credentials).
 
 ## 5. Symptom → Cause → Fix
 

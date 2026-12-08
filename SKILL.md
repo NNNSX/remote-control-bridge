@@ -13,7 +13,7 @@ The bridge service lives in THIS skill. The former three services (bridge-api 88
 
 - `node/sessiond.mjs` — THE single loopback service on port 8877: static web workspace, public `/api/v1/*` (Origin/Sec-Fetch-Site/Content-Type guarded), internal `/internal/v1/*` (session-key guarded), SSH/SFTP sessions, optional tus uploads (off by default); the authorization control plane runs in-process via `node/lib/control-plane.mjs` (grants persisted in `node-data/control_grants.json`, file unchanged)
 - `node/node_modules/` — dependencies (ssh2, @tus/server, tus-js-client), installed via `npm install` in `node/`; not tracked in the repo
-- `node-data/` — sessiond.key, control_signing.key, control_grants.json, known_hosts (auth material; never print contents)
+- `node-data/` — sessiond.key, control_signing.key, control_grants.json, known_hosts, credentials.v1.json (auth material; never print contents; credentials.v1.json holds Windows-DPAPI-encrypted saved passwords — metadata routes exist, blob routes do not)
 - `assets/` — web workspace static files served at `http://127.0.0.1:8877`
 - `node/bridge-api.mjs`, `node/bridge-control.mjs`, `node/lib/control-client.mjs` were removed by the merge; do not recreate them
 
@@ -45,7 +45,7 @@ Backups of this skill live OUTSIDE it, in a backups root of your choosing (one t
 
 ## SSH session lifecycle (hard rule)
 
-- The SSH session is created ONLY by the user through the web workspace at `http://127.0.0.1:8877` (password entry in the browser; passwords are never persisted). The agent must never attempt to establish, self-connect, or re-create the SSH session itself, and must not modify remote `authorized_keys`.
+- The SSH session is created ONLY by the user through the web workspace at `http://127.0.0.1:8877`. Passwords are never stored in plaintext: with the cockpit's opt-in remember-password checkbox (off by default), a successful connect stores a Windows DPAPI (`CurrentUser`) encrypted copy in `node-data/credentials.v1.json`; only the cockpit can then reconnect a saved host in one click (reconnect chips / reconnect-all after a drop or restart). The agent must never attempt to establish, self-connect, re-create, or request reconnect of an SSH session, must not touch `/api/v1/credentials*` (user-browser-only routes), and must not modify remote `authorized_keys`. DPAPI does NOT protect against malware running as the same Windows user — that boundary is documented, not assumed away.
 - The session lives inside the single merged service process (port 8877): ANY restart of the service — or losing the SSH transport — drops the SSH session. After such a loss, ask the user to reconnect on the web page, then verify with `status`.
 - If the client cannot reach the bridge: run `node node\manage-services-node.mjs status Server --data-dir <skill-root>\node-data`, and if it reports stopped, `start Server` (via the WMI pattern above) — this skill OWNS the service, so starting it is local service management, not a client bypass. Only if the service is healthy but no Agent-authorized session exists, ask the user to reconnect at `http://127.0.0.1:8877`.
 - Before restarting the service, troubleshooting 403/unreachable errors, or working across multiple connected hosts, read `PLAYBOOK.md` §3–§4 (failure triage, multi-host routing, restart discipline).

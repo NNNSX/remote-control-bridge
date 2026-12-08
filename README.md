@@ -46,7 +46,7 @@ cd node && npm install && cd ..
 start-services.cmd        :: or the WMI pattern in SKILL.md for agent sandboxes
 ```
 
-Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser — **passwords are never persisted anywhere**; any service restart requires re-entering them.
+Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. Passwords are never stored in plaintext — with the opt-in remember-password checkbox (off by default), a successful connect saves a Windows DPAPI (`CurrentUser`) encrypted copy that enables one-click reconnects from the cockpit after a drop or restart; without it, restarts require re-entering passwords.
 
 Then drive everything through the bundled client:
 
@@ -62,7 +62,7 @@ Exit codes: `0` success · `1` failure (read stdout JSON) · `2` usage error · 
 
 ## Security model
 
-- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local).
+- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are DPAPI-encrypted (`CurrentUser`) at rest in `node-data/credentials.v1.json`, readable only by the cockpit's browser-only routes — never by the bundled client or the agent API. DPAPI protects against other Windows users and offline disk theft; it does not protect against malware running as the same Windows user.
 - The agent can only act through the client and only on hosts where the user enabled the agent toggle.
 - Remote paths are validated (`safeRelative`): no `..`, no backslashes, no `.ssh`/`.git`/`.env*`, no NUL. Relative paths anchor at `$HOME`; POSIX absolute paths pass through.
 - Session-scoped mutations arriving over the key-free public API (Agent toggle, session close) additionally require the browser's `HttpOnly` recovery cookie for that session — a local process cannot flip the Agent switch on a host the user never enabled it for, and agent-disabled hosts are absent from the session listing.
@@ -84,12 +84,13 @@ Both were written as living operational documents — absolute paths appear as `
 ```
 assets/            cockpit UI (vanilla JS/CSS, no framework)
 node/              the service: sessiond.mjs + lib/ (auth, control plane, SFTP pool,
-                   pipelined engine, tus store, socks proxy, task services)
+                   pipelined engine, tus store, socks proxy, DPAPI credential vault,
+                   task services)
 scripts/           bridge-client.mjs — the only client agents should use
 start-services.cmd idempotent interactive start
 SKILL.md           agent-facing skill manifest
 PLAYBOOK.md        agent-facing usage strategy
-node-data/         NOT in the repo: session keys, grants, logs (machine-local only)
+node-data/         NOT in the repo: session keys, grants, DPAPI-encrypted saved passwords, logs (machine-local only)
 ```
 
 ## Status

@@ -13,6 +13,7 @@
   </header>
   <nav class="session-strip" aria-label="已连接会话">
     <div id="sessionList" class="session-list"></div>
+    <div id="savedHosts" class="saved-hosts"></div>
     <button id="addHost" class="add-host" type="button">＋ 连接主机</button>
   </nav>
   <main class="cockpit" id="workspace">
@@ -43,12 +44,14 @@
       <label>主机<input id="host" name="host" autocomplete="off" placeholder="192.0.2.10" required></label>
       <div class="field-row"><label>端口<input id="port" name="port" type="number" min="1" max="65535" value="22" required></label><label>用户名<input id="username" name="username" autocomplete="username" placeholder="remote-user" required></label></div>
       <label id="passwordField">密码<input id="password" name="password" type="password" autocomplete="current-password"></label>
+      <div id="savedPasswordUi" class="saved-password-ui" hidden><span class="saved-pill">已保存加密密码</span><button id="forgetSavedPassword" class="btn ghost" type="button">忘记已保存密码</button></div>
+      <label class="connection-option" id="rememberPasswordField" hidden><input id="rememberPassword" type="checkbox">记住密码（Windows DPAPI 本机加密，仅驾驶舱可重连）</label>
       <label class="connection-option"><input id="saveProfile" type="checkbox" checked>保存连接配置（不含密码）</label>
       <label class="connection-option"><input id="connectAgentEnabled" type="checkbox" checked>建连时允许本地 Agent</label>
       <div class="commands"><button id="connect" class="btn primary" type="submit">连接并读取状态</button><button id="closeDrawer" class="btn ghost drawer-close" type="button">取消</button></div>
       <div id="connectNotice" class="connect-notice" role="status" aria-live="polite"></div>
     </form>
-    <div class="connection-note">密码只用于本次 SSH 握手，不会写入配置、日志或磁盘。支持同时连接多台主机，在顶部胶囊条切换。</div>
+    <div class="connection-note">连接配置只保存在浏览器本地（不含密码）；勾选「记住密码」时，密码经 Windows DPAPI 加密后存入本机服务数据目录，只能由本机当前 Windows 用户通过本驾驶舱解密重连，Agent 与命令行永远接触不到。支持同时连接多台主机，在顶部胶囊条切换。</div>
   </aside>
   <script src="/app.js"></script>
 </body>

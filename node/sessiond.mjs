@@ -22,6 +22,7 @@ import { SftpTusStore } from "./lib/sftp-tus-store.mjs";
 import { authorizeTusRequest } from "./lib/tus-request.mjs";
 import { handleSocksConnection } from "./lib/socks-proxy.mjs";
 import { sftpReadPipelined, sftpWritePipelined } from "./lib/sftp-pipelined.mjs";
+import { createCredentialVault } from "./lib/credential-vault.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const options = {};
@@ -64,6 +65,10 @@ if (persistentTasksEnabled) {
 }
 const sessions = new Map();
 const pendingHostKeys = new Map();
+const credentialVault = createCredentialVault(dataDir);
+// One in-flight connect per saved-credential target: double-clicked reconnect
+// chips must not spawn duplicate SSH sessions.
+const connectingKeys = new Set();
 let nextJob = 1;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 // Bounded retention for finished jobs: without eviction every completed job keeps its stdout/stderr
@@ -170,6 +175,7 @@ async function connectSsh(data) {
       result.trustRequired = { token, ...trustError };
       throw result;
     }
+    if (/authentication methods failed/i.test(error?.message || "")) { error.code = "auth_failed"; error.status_code = 401; }
     throw error;
   });
   // Without a persistent listener a second runtime "error" emission (e.g. keepalive
@@ -1072,11 +1078,18 @@ const server = http.createServer(async (request, response) => {
       const fetchSite = String(request.headers["sec-fetch-site"] || "").toLowerCase();
       if (fetchSite && !["same-origin", "none"].includes(fetchSite)) return json(response, 403, { error: "cross-site request rejected" });
       if (!loopbackAuthorities.has(String(request.headers.host || "").toLowerCase())) return json(response, 421, { error: "loopback host required" });
+      // Saved-password flows are browser-only: reconnecting from a stored secret
+      // must come from a real cockpit page. Browsers send Origin on same-origin
+      // POST/DELETE but not on GET, so Origin is only required for mutating calls;
+      // Sec-Fetch-Site must be same-origin whenever the header exists.
+      const credentialSensitive = request.method === "POST" && url.pathname === "/api/v1/sessions" || url.pathname.startsWith("/api/v1/credentials");
+      const needsOrigin = request.method !== "GET" && request.method !== "HEAD";
+      if (credentialSensitive && ((needsOrigin && !origin) || fetchSite !== "same-origin")) return json(response, 403, { error: "browser session required for credential operations" });
       // Marker for the per-session mutation handlers: this request arrived over
       // the key-free public entry, so session-scoped mutations must additionally
       // present the browser recovery cookie that maps to the target session.
       request._rcbViaPublicApi = true;
-      if (request.method === "GET" && url.pathname === "/api/v1/health") return json(response, 200, { ok: true, mode: "remote-control-bridge", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled });
+      if (request.method === "GET" && url.pathname === "/api/v1/health") return json(response, 200, { ok: true, mode: "remote-control-bridge", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled });
       // tus must see the ORIGINAL request.url (its path matches the public route now).
       if (url.pathname === "/api/v1/transfers" || url.pathname.startsWith("/api/v1/transfers/")) {
         if (!tusEnabled) return json(response, 404, { error: "transfers are disabled" });
@@ -1093,6 +1106,8 @@ const server = http.createServer(async (request, response) => {
       // local process could drive an Agent-unauthorized host by its listed session id.
       const allowed = request.method === "POST" && url.pathname === "/internal/v1/sessions"
         || url.pathname === "/internal/v1/sessions/recover" || url.pathname === "/internal/v1/host-keys/trust"
+        || request.method === "GET" && url.pathname === "/internal/v1/credentials"
+        || request.method === "DELETE" && /^\/internal\/v1\/credentials\/[^/]+$/.test(url.pathname)
         || url.pathname.startsWith("/internal/v1/agent/")
         || request.method === "GET" && /^\/internal\/v1\/sessions\/[^/]+\/status$/.test(url.pathname)
         || request.method === "POST" && /^\/internal\/v1\/sessions\/[^/]+\/agent$/.test(url.pathname)
@@ -1104,10 +1119,14 @@ const server = http.createServer(async (request, response) => {
   } catch (error) {
     try { process.stderr.write(`${JSON.stringify({ ts: new Date().toISOString(), event: "handler_error", path: url.pathname, message: error?.message || String(error) })}\n`); } catch {}
     if (response.headersSent) { try { response.destroy(); } catch {} return; }
-    return json(response, Number(error?.status_code) || 400, { error: error instanceof Error ? error.message : "session-daemon error" });
+    return json(response, Number(error?.status_code) || 400, { error: error instanceof Error ? error.message : "session-daemon error", ...(error?.code ? { code: error.code } : {}) });
   }
   try {
-    if (request.method === "GET" && url.pathname === "/internal/v1/health") return json(response, 200, { ok: true, mode: "ssh-session-daemon", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled });
+    if (request.method === "GET" && url.pathname === "/internal/v1/health") return json(response, 200, { ok: true, mode: "ssh-session-daemon", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled });
+    // Saved-credential metadata only: blobs never leave the vault file.
+    if (request.method === "GET" && url.pathname === "/internal/v1/credentials") return json(response, 200, { available: credentialVault.enabled, credentials: await credentialVault.list() });
+    const credentialDeleteMatch = url.pathname.match(/^\/internal\/v1\/credentials\/(.+)$/);
+    if (credentialDeleteMatch && request.method === "DELETE") { const key = decodeURIComponent(credentialDeleteMatch[1]); return json(response, 200, { deleted: await credentialVault.delete(key), key }); }
     if (request.method === "POST" && url.pathname === "/internal/v1/host-keys/trust") return json(response, 200, await trustPending((await readBody(request)).token));
     if (request.method === "GET" && url.pathname === "/internal/v1/sessions/recover") {
       const recovered = recoverSessions(sessions, request.headers.cookie);
@@ -1187,8 +1206,36 @@ const server = http.createServer(async (request, response) => {
     }
     if (request.method === "POST" && url.pathname === "/internal/v1/sessions") {
       const data = await readBody(request);
-      const connection = await connectSsh(data);
+      data.host = String(data.host || "").trim();
+      data.username = String(data.username || "").trim();
+      data.port = Number(data.port || 22);
+      const useSaved = data.use_saved_password === true;
+      const remember = data.remember_password === true;
+      if (useSaved && typeof data.password === "string" && data.password.length > 0) return json(response, 400, { error: "either type the password or use the saved one, not both" });
+      if ((useSaved || remember) && (data.auth_method || "password") !== "password") return json(response, 400, { error: "saved passwords apply to password authentication only" });
+      const targetKey = bindingKey(data.host, data.port, data.username);
+      if (useSaved && connectingKeys.has(targetKey)) return json(response, 409, { error: "a connection to this host is already in progress", code: "connect_in_progress" });
+      if (useSaved) {
+        const duplicateLive = [...sessions.values()].find((existing) => existing.host === data.host && existing.port === data.port && existing.username === data.username);
+        if (duplicateLive) return json(response, 409, { error: "this host already has a live session", code: "session_exists" });
+      }
+      let password = typeof data.password === "string" ? data.password : "";
+      let connection;
+      if (useSaved) connectingKeys.add(targetKey);
       try {
+        if (useSaved) {
+          try { password = await credentialVault.getPassword(targetKey); }
+          catch (error) { return json(response, Number(error?.status_code) || 422, { error: error.message, code: error?.code || "credential_error", key: targetKey }); }
+          connection = await connectSsh({ ...data, password });
+        } else {
+          connection = await connectSsh({ ...data, password });
+        }
+        if (useSaved) { try { await credentialVault.touchLastUsed(targetKey); } catch {} }
+        try {
+          if (remember && password) await credentialVault.put({ host: data.host, port: data.port, username: data.username, authMethod: "password", password, fingerprint: connection.fingerprint });
+        } catch (vaultError) {
+          process.stderr.write(`${JSON.stringify({ ts: new Date().toISOString(), event: "credential_save_failed", key: targetKey, message: vaultError?.message || String(vaultError) })}\n`);
+        }
         const firstTerminalId = id("term");
         const session = { id: id("session"), client: connection.client, host: data.host, port: Number(data.port || 22), username: data.username, fingerprint: connection.fingerprint, jobs: new Map(), terminals: new Map([[firstTerminalId, { terminal_id: firstTerminalId, index: 1, busy: false, current_job_id: null, jobs: [] }]]), agentEnabled: false, controlGrantId: null, controlGrantExpiresAt: null, agentRenewTimer: null, proxyEpoch: 0, proxyClosingCount: 0 };
         const authorization = await control.authorize(sessionBinding(session));
@@ -1206,7 +1253,7 @@ const server = http.createServer(async (request, response) => {
       } catch (error) {
         try { connection.client.end(); } catch {}
         throw error;
-      }
+      } finally { if (useSaved) connectingKeys.delete(targetKey); }
     }
     const match = url.pathname.match(/^\/internal\/v1\/sessions\/([^/]+)(?:\/(.*))?$/);
     if (match) {
@@ -1267,7 +1314,7 @@ const server = http.createServer(async (request, response) => {
   } catch (error) {
     if (response.headersSent) { response.destroy(); return; }
     if (error.trustRequired) return json(response, 409, { error: error.message, trust_required: true, ...error.trustRequired });
-    return json(response, Number(error?.status_code) || 400, { error: error instanceof Error ? error.message : "session-daemon error" });
+    return json(response, Number(error?.status_code) || 400, { error: error instanceof Error ? error.message : "session-daemon error", ...(error?.code ? { code: error.code } : {}) });
   }
 });
 

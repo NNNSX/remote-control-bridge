@@ -1,4 +1,4 @@
-const state = { session: null, activeSessionId: null, sessions: new Map(), switchEpoch: 0, hostStatus: null, monitorTimer: null, monitoringPaused: false };
+const state = { session: null, activeSessionId: null, sessions: new Map(), switchEpoch: 0, hostStatus: null, monitorTimer: null, monitoringPaused: false, creds: [], vaultEnabled: false };
 const $ = (selector) => document.querySelector(selector);
 const PROFILE_STORAGE_KEY = "remote-control-bridge.connection-profiles.v1";
 const ACTIVE_SESSION_STORAGE_KEY = "remote-control-bridge.active-session.v1";
@@ -89,6 +89,7 @@ function renderSessionList() {
     const hostLabel = ctx.hostStatus?.hostname ? ` · ${escapeHtml(ctx.hostStatus.hostname)}` : "";
     return `<div class="session-capsule${active ? " active" : ""}" data-session-switch="${escapeHtml(ctx.id)}" role="button" tabindex="0" title="切换到 ${escapeHtml(ctx.username)}@${escapeHtml(ctx.host)}${hostLabel}"><span class="dot${degraded ? " warn" : ""}" title="${degraded ? "部分采样失败" : "监控中"}"></span><span class="capsule-name">${escapeHtml(ctx.username)}@${escapeHtml(ctx.host)}</span>${ctx.agentEnabled ? `<span class="agent-badge" title="本地 Agent 已授权">Agent</span>` : ""}<button class="capsule-close" data-session-disconnect="${escapeHtml(ctx.id)}" type="button" title="断开此会话">×</button></div>`;
   }).join("");
+  renderSavedHosts();
 }
 async function switchSession(id) {
   if (!id || id === state.activeSessionId) return;
@@ -114,19 +115,73 @@ function activateContext(ctx, { autoRefresh = true } = {}) {
   if (autoRefresh) void refresh({ silent: true });
 }
 function isSessionGoneError(error) { return error.status === 404 || (error.status === 400 && /unknown or disconnected session/i.test(String(error.message || ""))); }
+function credentialKey(host, port, username) { return `${String(host).trim()}|${Number(port)}|${String(username).trim()}`; }
+function savedCredentialFor(host, port, username) { const key = credentialKey(host, port, username); return state.creds.find((item) => item.key === key) || null; }
+function liveSessionFor(host, port, username) { return [...state.sessions.values()].find((ctx) => ctx.host === String(host) && Number(ctx.port) === Number(port) && ctx.username === String(username)); }
+async function loadCredentials() {
+  if (!state.vaultEnabled) { state.creds = []; renderSavedHosts(); updateSavedPasswordUi(); return; }
+  try { const doc = await request("/api/v1/credentials"); state.creds = doc.available ? (doc.credentials || []) : []; }
+  catch { state.creds = []; }
+  renderSavedHosts();
+  updateSavedPasswordUi();
+}
+function renderSavedHosts() {
+  const strip = $("#savedHosts");
+  if (!strip) return;
+  const offline = state.creds.filter((cred) => !liveSessionFor(cred.host, cred.port, cred.username));
+  if (!offline.length) { strip.innerHTML = ""; return; }
+  const chips = offline.map((cred) => {
+    const busy = reconnectingCreds.has(cred.key);
+    const label = busy ? `↻ 重连中 ${escapeHtml(cred.username)}@${escapeHtml(cred.host)}…` : `↻ ${escapeHtml(cred.username)}@${escapeHtml(cred.host)}`;
+    return `<span class="saved-host-chip"><button class="chip-reconnect" data-reconnect-cred="${escapeHtml(cred.key)}"${busy ? " disabled" : ""} type="button" title="使用已保存密码重连 ${escapeHtml(cred.username)}@${escapeHtml(cred.host)}">${label}</button><button class="chip-forget" data-forget-cred="${escapeHtml(cred.key)}" type="button" title="忘记已保存密码">×</button></span>`;
+  }).join("");
+  const anyBusy = offline.some((cred) => reconnectingCreds.has(cred.key));
+  const reconnectAll = offline.length >= 2 ? `<button id="reconnectAll" class="chip-reconnect chip-all"${anyBusy ? " disabled" : ""} type="button" title="用已保存密码依次重连所有离线主机">全部重连（${offline.length}）</button>` : "";
+  strip.innerHTML = chips + reconnectAll;
+}
+const reconnectingCreds = new Set();
+async function reconnectSaved(cred) {
+  if (!cred || reconnectingCreds.has(cred.key) || liveSessionFor(cred.host, cred.port, cred.username)) return;
+  reconnectingCreds.add(cred.key);
+  renderSavedHosts();
+  showNotice(`正在重连 ${cred.username}@${cred.host}…`);
+  try { await openSession({ protocol: "ssh", host: cred.host, port: Number(cred.port), username: cred.username, auth_method: "password", use_saved_password: true, remember_password: false }); }
+  finally { reconnectingCreds.delete(cred.key); renderSavedHosts(); }
+}
+async function forgetCredential(key, { quiet = false } = {}) {
+  try { await request(`/api/v1/credentials/${encodeURIComponent(key)}`, { method: "DELETE" }); }
+  catch (error) { showNotice(`删除已保存密码失败：${error.message}`); return false; }
+  await loadCredentials();
+  if (!quiet) showNotice("已删除该主机的加密密码。");
+  return true;
+}
+function updateSavedPasswordUi() {
+  const passwordMode = $("#authMethod").value === "password";
+  const host = $("#host").value.trim(); const port = Number($("#port").value || 22); const username = $("#username").value.trim();
+  const saved = passwordMode && host && username ? savedCredentialFor(host, port, username) : null;
+  const ui = $("#savedPasswordUi");
+  if (ui) ui.hidden = !saved;
+  const rememberField = $("#rememberPasswordField");
+  if (rememberField) rememberField.hidden = !(state.vaultEnabled && passwordMode);
+  if (!passwordMode && $("#rememberPassword").checked) $("#rememberPassword").checked = false;
+  $("#password").placeholder = saved ? "留空则使用已保存密码，或输入新密码覆盖" : "";
+  $("#password").required = passwordMode && !saved;
+}
+
 async function handleSessionGone(sessionId) {
   if (!state.sessions.has(sessionId)) return;
   const ctx = state.sessions.get(sessionId);
   state.sessions.delete(sessionId);
   const remaining = [...state.sessions.values()].sort((a, b) => b.createdAt - a.createdAt);
+  const chipHint = (target) => savedCredentialFor(target.host, target.port, target.username) ? `顶部「↻ ${target.username}@${target.host}」可一键重连。` : "";
   if (sessionId === state.activeSessionId) {
-    if (remaining.length) { activateContext(remaining[0]); showNotice("SSH 会话已失效，已切换到其他会话"); }
+    if (remaining.length) { activateContext(remaining[0]); showNotice(`SSH 会话已失效，已切换到其他会话。${chipHint(ctx)}`); }
     else {
       clearSessionState();
       $("#hostTitle").textContent = "尚未连接"; $("#hostMeta").textContent = ""; $("#dashboard").innerHTML = ""; renderSessionList();
-      showNotice("SSH 会话已失效，请重新连接一次。");
+      showNotice(savedCredentialFor(ctx.host, ctx.port, ctx.username) ? `${ctx.username}@${ctx.host} 已断开 — 点击顶部「↻ ${ctx.username}@${ctx.host}」可一键重连。` : "SSH 会话已失效，请重新连接一次。");
     }
-  } else { renderSessionList(); showNotice(`后台会话 ${ctx ? `${ctx.username}@${ctx.host}` : sessionId} 已断开`); }
+  } else { renderSessionList(); showNotice(`后台会话 ${ctx ? `${ctx.username}@${ctx.host}` : sessionId} 已断开。${ctx ? chipHint(ctx) : ""}`); }
 }
 
 function gpuProcessRows(gpuIndex, processes) {
@@ -241,8 +296,10 @@ async function openSession(payload) {
     state.sessions.set(ctx.id, ctx);
     activateContext(ctx, { autoRefresh: false });
     $("#password").value = "";
+    $("#rememberPassword").checked = false;
     setDrawerOpen(false);
     await syncAgentPreference(ctx.agentEnabled, ctx);
+    void loadCredentials();
     if (state.activeSessionId !== ctx.id) return true;
     renderStatus(result.status); $("#lastRefresh").textContent = `更新于 ${new Date().toLocaleTimeString()}`;
     renderSessionList();
@@ -258,6 +315,20 @@ async function openSession(payload) {
       }
       showNotice("已取消主机密钥信任；未建立连接。"); return false;
     }
+    const code = error.payload?.code;
+    const credentialProblem = payload.use_saved_password && ![409].includes(error.status) || ["credential_unreadable", "credential_missing", "credential_crypto_timeout", "credential_crypto_unavailable"].includes(code);
+    if (credentialProblem) {
+      setDrawerOpen(true);
+      $("#host").value = payload.host; $("#port").value = payload.port; $("#username").value = payload.username;
+      $("#password").value = "";
+      $("#authMethod").value = "password";
+      updateAuthMethod();
+      await loadCredentials();
+      $("#password").focus();
+      showNotice(code === "auth_failed" ? `已保存的密码被远程拒绝（可能已更改）：${error.message}` : error.message);
+      return false;
+    }
+    if (error.status === 409) { showNotice(error.message); return false; }
     showNotice(`连接失败：${error.message}`);
   }
 }
@@ -280,7 +351,13 @@ async function syncAgentPreference(enabled, ctx = activeContext()) {
 async function connect(event) {
   event.preventDefault(); const form = new FormData($("#connectForm"));
   $("#connect").disabled = true; showNotice("正在建立 SSH 会话…");
-  const payload = { protocol: form.get("protocol"), host: form.get("host"), port: Number(form.get("port")), username: form.get("username"), auth_method: form.get("auth_method"), password: form.get("password") };
+  const payload = { protocol: form.get("protocol"), host: String(form.get("host") || "").trim(), port: Number(form.get("port")), username: String(form.get("username") || "").trim(), auth_method: form.get("auth_method"), password: form.get("password") };
+  const passwordMode = payload.auth_method === "password";
+  const typed = String(payload.password || "");
+  const remember = passwordMode && state.vaultEnabled && $("#rememberPassword").checked;
+  const saved = savedCredentialFor(payload.host, payload.port, payload.username);
+  if (passwordMode && !typed && saved) { delete payload.password; payload.use_saved_password = true; payload.remember_password = false; }
+  else { payload.remember_password = passwordMode && remember; }
   try {
     const connectedSuccessfully = await openSession(payload);
     if (connectedSuccessfully && $("#saveProfile").checked) saveProfile(payload);
@@ -290,8 +367,9 @@ async function connect(event) {
 function updateAuthMethod() {
   const passwordMode = $("#authMethod").value === "password";
   $("#passwordField").hidden = !passwordMode;
-  $("#password").required = passwordMode;
+  $("#password").required = passwordMode && !savedCredentialFor($("#host").value.trim(), Number($("#port").value || 22), $("#username").value.trim());
   if (!passwordMode) $("#password").value = "";
+  updateSavedPasswordUi();
 }
 
 function readProfiles() {
@@ -312,7 +390,7 @@ function applyProfile() {
   $("#authMethod").value = profile.auth_method || "password";
   updateAuthMethod();
   $("#password").value = "";
-  showNotice("已填充连接配置，请输入密码后连接。");
+  showNotice(savedCredentialFor(profile.host, profile.port, profile.username) ? "已填充连接配置；该主机已有加密保存的密码，可直接连接。" : "已填充连接配置，请输入密码后连接。");
 }
 function saveProfile(payload) {
   const profile = { label: payload.username + "@" + payload.host + ":" + payload.port, protocol: payload.protocol || "ssh", host: payload.host, port: payload.port, username: payload.username, auth_method: payload.auth_method || "password", updated_at: new Date().toISOString() };
@@ -326,8 +404,12 @@ function saveProfile(payload) {
 async function deleteProfile() {
   const id = $("#savedProfile").value;
   if (!id) return;
+  const profile = readProfiles().find((item) => item.id === id);
   localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(readProfiles().filter((item) => item.id !== id)));
   renderProfiles();
+  if (profile && savedCredentialFor(profile.host, profile.port, profile.username)) {
+    if (window.confirm("该主机还有加密保存的密码，是否一并删除？")) await forgetCredential(credentialKey(profile.host, profile.port, profile.username), { quiet: true });
+  }
   showNotice("连接配置已删除。");
 }
 
@@ -457,6 +539,9 @@ async function init() {
       if (keyOption) { keyOption.disabled = true; keyOption.hidden = true; }
       if ($("#authMethod").value === "key") { $("#authMethod").value = "password"; updateAuthMethod(); }
     }
+    state.vaultEnabled = Boolean(health?.credential_vault_enabled);
+    $("#rememberPasswordField").hidden = !state.vaultEnabled;
+    await loadCredentials();
     $("#health").textContent = "本地服务在线";
   }
   catch (error) { $("#health").textContent = `服务不可用：${error.message}`; }
@@ -465,4 +550,16 @@ async function init() {
 }
 
 $("#connectForm").addEventListener("submit", connect); $("#authMethod").addEventListener("change", updateAuthMethod); $("#refresh").addEventListener("click", () => refresh({ manual: true })); $("#refreshInterval").addEventListener("change", updateRefreshSchedule); $("#pauseMonitoring").addEventListener("click", toggleMonitoringPause); $("#agentEnabled").addEventListener("change", toggleAgent); $("#disconnect").addEventListener("click", () => disconnect()); $("#addHost").addEventListener("click", () => setDrawerOpen(true)); $("#closeDrawer").addEventListener("click", () => setDrawerOpen(false)); $("#drawerMask").addEventListener("click", () => setDrawerOpen(false)); document.addEventListener("keydown", (event) => { if (event.key === "Escape") setDrawerOpen(false); }); $("#sessionList").addEventListener("click", (event) => { const disconnectButton = event.target.closest("[data-session-disconnect]"); if (disconnectButton) { disconnect(disconnectButton.dataset.sessionDisconnect); return; } const item = event.target.closest("[data-session-switch]"); if (item) switchSession(item.dataset.sessionSwitch); }); $("#sessionList").addEventListener("keydown", (event) => { if (!["Enter", " "].includes(event.key)) return; if (event.target.closest("[data-session-disconnect]")) return; const item = event.target.closest("[data-session-switch]"); if (item) { event.preventDefault(); switchSession(item.dataset.sessionSwitch); } }); $("#savedProfile").addEventListener("change", applyProfile); $("#deleteProfile").addEventListener("click", deleteProfile);
+for (const field of ["host", "port", "username"]) $("#" + field).addEventListener("input", updateSavedPasswordUi);
+$("#forgetSavedPassword").addEventListener("click", () => { const key = credentialKey($("#host").value.trim(), Number($("#port").value || 22), $("#username").value.trim()); if (key && window.confirm("删除该主机已保存的加密密码？删除后需重新输入密码。")) void forgetCredential(key); });
+$("#savedHosts").addEventListener("click", (event) => {
+  const forget = event.target.closest("[data-forget-cred]");
+  if (forget) { if (window.confirm("删除该主机已保存的加密密码？")) void forgetCredential(forget.dataset.forgetCred); return; }
+  const chip = event.target.closest("[data-reconnect-cred]");
+  if (chip) void reconnectSaved(state.creds.find((cred) => cred.key === chip.dataset.reconnectCred));
+  if (event.target.closest("#reconnectAll")) {
+    const offline = state.creds.filter((cred) => !liveSessionFor(cred.host, cred.port, cred.username));
+    void (async () => { for (const cred of offline) await reconnectSaved(cred); })();
+  }
+});
 connected(false); renderProfiles(); updateAuthMethod(); renderSessionList(); init();
