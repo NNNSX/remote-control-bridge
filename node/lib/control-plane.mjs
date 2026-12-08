@@ -38,12 +38,23 @@ export async function createControlPlane({ dataDir }) {
   function createGrant(binding, requested, ttl = 86400) { const checked = validateBinding(binding); if (!Array.isArray(requested) || !requested.length || requested.some((scope) => !SCOPES.has(scope))) throw new Error("unsupported scope"); validateTtl(ttl); const id = `grant-${crypto.randomBytes(18).toString("base64url")}`; const grant = { binding: checked, scopes: [...new Set(requested)].sort(), exp: Math.floor(Date.now() / 1000) + ttl, revoked: false }; grants.set(id, grant); return grantResult(id, grant); }
   function renewGrant(id, binding, ttl = 86400) { const checked = validateBinding(binding); validateTtl(ttl); const grant = grants.get(id); if (!grant) throw new Error("unknown grant"); if (grant.revoked) throw new Error("grant is revoked"); if (JSON.stringify(grant.binding) !== JSON.stringify(checked)) throw new Error("grant is bound to another session"); grant.exp = Math.floor(Date.now() / 1000) + ttl; return grantResult(id, grant); }
   function activeGrant(binding) { const checked = validateBinding(binding); return [...grants.entries()].filter(([, grant]) => !grant.revoked && grant.exp > Date.now() / 1000 && JSON.stringify(grant.binding) === JSON.stringify(checked)).sort((a, b) => b[1].exp - a[1].exp)[0] || null; }
+  // In-memory flip is synchronous: callers must revoke BEFORE any awaited teardown so
+  // in-flight authorizations cannot adopt (or mint work under) a dying grant.
+  function revokeBindingInMemory(checked) {
+    let count = 0;
+    for (const grant of grants.values()) {
+      if (!grant.revoked && JSON.stringify(grant.binding) === JSON.stringify(checked)) { grant.revoked = true; count += 1; }
+    }
+    return count;
+  }
   function verifyToken(token, binding, scope) { if (typeof token !== "string" || token.split(".").length !== 2) throw new Error("invalid capability token"); const [encoded, supplied] = token.split("."); const expected = crypto.createHmac("sha256", key).update(encoded).digest("base64url"); const suppliedBuffer = Buffer.from(supplied); const expectedBuffer = Buffer.from(expected); if (suppliedBuffer.length !== expectedBuffer.length || !crypto.timingSafeEqual(suppliedBuffer, expectedBuffer)) throw new Error("invalid capability signature"); let claims; try { claims = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")); } catch { throw new Error("invalid capability claims"); } const checked = validateBinding(binding); const grant = grants.get(claims.jti); if (!grant || grant.revoked || grant.exp <= Date.now() / 1000 || claims.exp !== grant.exp || JSON.stringify(grant.binding) !== JSON.stringify(checked) || JSON.stringify(claims.binding) !== JSON.stringify(checked)) throw new Error("capability is expired, revoked, or bound to another session"); if (scope != null && (!SCOPES.has(scope) || !grant.scopes.includes(scope))) throw new Error("capability does not include the requested scope"); return claims; }
   return {
-    async grant(binding, scopes, ttlSeconds = 86400) { const result = createGrant(binding, scopes, ttlSeconds); await save(); return result; },
+    async grant(binding, scopes, ttlSeconds = 86400) { const checked = validateBinding(binding); // one active grant per binding: minting must not leave older grants behind, or a later toggle-off that revokes only the newest id silently resurrects Agent access
+      const prior = revokeBindingInMemory(checked); const result = createGrant(checked, scopes, ttlSeconds); await save(); return result; },
     async renew(grantId, binding, ttlSeconds = 86400) { const result = renewGrant(grantId, binding, ttlSeconds); await save(); return result; },
     async authorize(binding) { const grant = activeGrant(binding); return { authorized: Boolean(grant), grant: grant ? { grant_id: grant[0], ...grant[1] } : null }; },
     async verify(token, binding, scope) { return { authorized: true, claims: verifyToken(token, binding, scope) }; },
     async revoke(grantId) { const grant = grants.get(grantId); if (!grant) throw new Error("unknown grant"); grant.revoked = true; await save(); return { revoked: true }; },
+    async revokeBinding(binding) { const checked = validateBinding(binding); const count = revokeBindingInMemory(checked); if (count) await save(); return { revoked: count }; },
   };
 }

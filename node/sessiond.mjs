@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -56,6 +57,57 @@ if (persistentTasksEnabled) {
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("--port must be between 1024 and 65535");
 
 const serviceKey = await loadOrCreateKey(keyPath);
+// Cockpit bootstrap token: Origin/Sec-Fetch-Site are browser-enforced headers any
+// local process can forge, so the saved-password and session-creation routes need an
+// unforgeable shared secret. The token persists in node-data/ (inside the user
+// profile, unreadable to other Windows users) and is stable across restarts, so the
+// browser only bootstraps once; it travels as ?token= on first open and then as a
+// header from localStorage.
+const cockpitTokenPath = path.join(dataDir, "cockpit.token");
+let cockpitToken = null;
+try {
+  cockpitToken = (await fs.readFile(cockpitTokenPath, "utf8")).trim();
+} catch (error) {
+  // A transient read error (AV lock, EACCES) must NOT silently regenerate the token:
+  // that would invalidate the browser's saved copy. Only a missing file bootstraps.
+  if (error?.code !== "ENOENT") throw error;
+}
+if (!cockpitToken || !/^[A-Za-z0-9_-]{32,128}$/.test(cockpitToken)) {
+  cockpitToken = crypto.randomBytes(32).toString("base64url");
+  await fs.mkdir(dataDir, { recursive: true });
+  const tokenTmp = `${cockpitTokenPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tokenTmp, cockpitToken, { encoding: "utf8", mode: 0o600 });
+  await fs.rename(tokenTmp, cockpitTokenPath).catch(async (renameError) => { try { await fs.unlink(tokenTmp); } catch {} throw renameError; });
+}
+let cockpitTokenMtimeMs = 0;
+try { cockpitTokenMtimeMs = (await fs.stat(cockpitTokenPath)).mtimeMs; } catch {}
+// `manage-services-node.mjs Token rotate` rewrites the file in place; refresh BEFORE
+// comparing (not on miss — a still-valid old token would otherwise never reach the
+// mtime check and rotation would never revoke it). Stat is throttled to ~4/s so
+// hammered requests cannot turn this into an IO amplifier; a wrong-token request
+// leaks nothing through it.
+let lastTokenStatAt = 0;
+async function refreshCockpitToken() {
+  const now = Date.now();
+  if (now - lastTokenStatAt < 250) return;
+  lastTokenStatAt = now;
+  try {
+    const stat = await fs.stat(cockpitTokenPath);
+    if (stat.mtimeMs !== cockpitTokenMtimeMs) {
+      const value = (await fs.readFile(cockpitTokenPath, "utf8")).trim();
+      if (/^[A-Za-z0-9_-]{32,128}$/.test(value)) {
+        cockpitToken = value;
+        cockpitTokenMtimeMs = stat.mtimeMs;
+      }
+    }
+  } catch {}
+}
+async function cockpitTokenValid(request, urlObject) {
+  await refreshCockpitToken();
+  const expectedBuffer = Buffer.from(String(cockpitToken));
+  const given = Buffer.from(String(request.headers["x-rcb-cockpit-token"] || urlObject.searchParams.get("token") || ""));
+  return given.length === expectedBuffer.length && crypto.timingSafeEqual(given, expectedBuffer);
+}
 const control = await createControlPlane({ dataDir });
 let localTaskIndex = null;
 let localTaskIndexError = null;
@@ -75,7 +127,7 @@ const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 // (and per-chunk copies inside job.events) in session.jobs + terminal.jobs forever, which exhausted
 // the V8 heap during bulk large-output transfers (an OOM crash shaped this cap).
 const MAX_COMPLETED_JOBS = 64;
-const MAX_COMPLETED_OUTPUT_BUDGET = 256 * 1024 * 1024;
+const MAX_COMPLETED_OUTPUT_BUDGET = 32 * 1024 * 1024;
 const MIN_COMPLETED_JOBS_KEPT = 8;
 
 // Crash last words: log before dying without swallowing (uncaughtExceptionMonitor lets the
@@ -83,6 +135,11 @@ const MIN_COMPLETED_JOBS_KEPT = 8;
 // writeSync(2) so the line flushes to the manage pipe before process.exit.
 process.on("uncaughtExceptionMonitor", (error) => { try { fsSync.writeSync(2, `${JSON.stringify({ ts: new Date().toISOString(), event: "uncaught_exception", message: error?.message || String(error), stack: error?.stack || null })}\n`); } catch {} });
 process.on("unhandledRejection", (reason) => { try { fsSync.writeSync(2, `${JSON.stringify({ ts: new Date().toISOString(), event: "unhandled_rejection", message: reason?.message || String(reason), stack: reason?.stack || null })}\n`); } catch {} process.exit(1); });
+// Piped stdio from the manage anchor: if the anchor dies the pipes emit async EPIPE
+// "error" events that try/catch around write cannot see; swallow or the bridge crashes
+// and drops every live SSH session.
+process.stdout.on("error", () => {});
+process.stderr.on("error", () => {});
 
 function json(response, status, value, headers = {}) {
   if (response.headersSent || response.writableEnded || response.destroyed) return;
@@ -213,25 +270,25 @@ function applyAgentGrant(session, grant, restartRenewal = true) {
 async function revokeAgentGrant(session, { force = false } = {}) {
   stopAgentGrantRenewal(session);
   const binding = sessionBinding(session);
-  let grantId = session.controlGrantId;
-  if (!grantId) {
-    // The session may have adopted a grant created by a sibling: resolve by binding.
-    try { const adoption = await control.authorize(binding); grantId = adoption.grant?.grant_id || null; } catch { grantId = null; }
-  }
   session.agentEnabled = false;
   session.controlGrantId = null;
   session.controlGrantExpiresAt = null;
   if (force) {
-    // A forced revoke disables the Agent for every session sharing this host binding:
-    // detach siblings too, or they keep polling a revoked grant forever.
-    for (const other of sessions.values()) {
-      if (other !== session && other.agentEnabled && JSON.stringify(sessionBinding(other)) === JSON.stringify(binding)) detachAgentGrant(other);
-    }
-    if (grantId) { try { await control.revoke(grantId); } catch {} }
+    // A forced revoke disables the Agent for every session sharing this host binding —
+    // detached siblings included (their renewal may already have failed and detached
+    // them, but their proxies can still be listening). Detach and revoke the WHOLE
+    // binding BEFORE closing proxies: the in-memory flip is synchronous, so in-flight
+    // agent requests cannot adopt a grant (and reopen a proxy) during the awaited
+    // unforwardIn calls. The SOCKS reverse proxy is an agent-only facility with an
+    // unauthenticated remote listener.
+    const peers = [...sessions.values()].filter((other) => other !== session && JSON.stringify(sessionBinding(other)) === JSON.stringify(binding));
+    for (const other of peers) detachAgentGrant(other);
+    try { await control.revokeBinding(binding); } catch {}
+    await Promise.allSettled([session, ...peers].map((target) => closeProxy(target)));
     return;
   }
   const shared = [...sessions.values()].some((other) => other !== session && other.agentEnabled && JSON.stringify(sessionBinding(other)) === JSON.stringify(binding));
-  if (!shared && grantId) { try { await control.revoke(grantId); } catch {} }
+  if (!shared) { try { await control.revokeBinding(binding); } catch {} }
 }
 function detachAgentGrant(session) {
   stopAgentGrantRenewal(session);
@@ -269,6 +326,9 @@ async function closeProxy(session) {
   } finally { session.proxyClosingCount -= 1; }
 }
 async function ensureProxy(session) {
+  // Agent-only facility: a job submitted before an Agent toggle-off must not reopen
+  // the listener asynchronously after revokeAgentGrant finished tearing it down.
+  if (session.agentEnabled === false) throw new Error("agent access is disabled for this session");
   if (session.proxyClosingCount) throw new Error("proxy close in progress");
   if (session.proxy) return session.proxy;
   if (session.proxyOpening) return session.proxyOpening;
@@ -316,6 +376,7 @@ async function closeSession(session, endClient = true) {
     if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = null; }
     if (job.cancelGraceTimer) { clearTimeout(job.cancelGraceTimer); job.cancelGraceTimer = null; }
     try { job.stream?.close(); } catch {}
+    if (!job.finishedAt) finishJob(job, "cancelled", { error: "session closed" });
   }
   await closeProxy(session);
   if (endClient) { try { session.client.end(); } catch {} }
@@ -333,7 +394,7 @@ async function agentSession(scope, targetId) {
     let grant = authorization.grant;
     if (!authorization.authorized && session.agentEnabled && session.controlGrantId) {
       try { grant = await control.renew(session.controlGrantId, sessionBinding(session), AGENT_GRANT_TTL_SECONDS); authorization = { authorized: true, grant }; }
-      catch { stopAgentGrantRenewal(session); session.agentEnabled = false; session.controlGrantId = null; session.controlGrantExpiresAt = null; continue; }
+      catch { stopAgentGrantRenewal(session); session.agentEnabled = false; session.controlGrantId = null; session.controlGrantExpiresAt = null; try { await closeProxy(session); } catch {} continue; }
     }
     const allowed = Boolean(authorization.authorized && grant?.scopes?.includes(scope));
     if (allowed) { applyAgentGrant(session, grant, false); return session; }
@@ -344,10 +405,16 @@ async function agentSession(scope, targetId) {
 }
 
 function execOnce(client, command, timeoutMs = 5000) {
+  // Status polls run every few seconds for every session; without a cap a noisy or
+  // compromised remote could balloon the heap inside the timeout window and crash
+  // the single-process bridge for all sessions.
+  const MAX_OUTPUT_BYTES = 1024 * 1024;
   return new Promise((resolve, reject) => client.exec(command, (error, stream) => {
     if (error) return reject(error);
     let settled = false;
     let output = "";
+    let outputBytes = 0;
+    let overflow = false;
     const finish = (callback, value) => {
       if (settled) return;
       settled = true;
@@ -363,10 +430,21 @@ function execOnce(client, command, timeoutMs = 5000) {
       finish(reject, new Error(`remote status command timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     timer.unref?.();
-    stream.on("data", (chunk) => { output += chunk.toString(); });
+    stream.on("data", (chunk) => {
+      if (overflow) return;
+      outputBytes += chunk.length;
+      if (outputBytes > MAX_OUTPUT_BYTES) {
+        overflow = true;
+        try { stream.signal("TERM"); } catch {}
+        try { stream.close(); } catch {}
+        try { stream.destroy(); } catch {}
+        return finish(reject, new Error(`remote status command output exceeded ${MAX_OUTPUT_BYTES} bytes`));
+      }
+      output += chunk.toString();
+    });
     stream.stderr.on("data", () => {});
     stream.on("error", (streamError) => finish(reject, streamError));
-    stream.on("close", (code) => code === 0 ? finish(resolve, output.trim()) : finish(reject, new Error(`remote status command exited with ${code}`)));
+    stream.on("close", (code) => { if (!overflow) code === 0 ? finish(resolve, output.trim()) : finish(reject, new Error(`remote status command exited with ${code}`)); });
   }));
 }
 
@@ -545,9 +623,15 @@ function startJob(session, data) {
   launch().catch((error) => finishJob(job, "failed", { error: error.message }));
   return { job_id: job.id, terminal_id: terminal.terminal_id, status: job.status };
 }
-function finishJob(job, status, result = {}) { if (job.finishedAt) return; if (job.timeoutTimer) clearTimeout(job.timeoutTimer); if (job.cancelGraceTimer) clearTimeout(job.cancelGraceTimer); job.status = status; job.finishedAt = Date.now(); job.result = result; const owner = sessions.get(job.sessionId); const terminal = owner?.terminals.get(job.terminalId); if (terminal && terminal.current_job_id === job.id) { terminal.busy = false; terminal.current_job_id = null; } appendEvent(job, "status", { status }); appendEvent(job, "end", { status, ...result }); pruneCompletedJobs(); }
+function finishJob(job, status, result = {}) { if (job.finishedAt) return; if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = null; } if (job.cancelGraceTimer) { clearTimeout(job.cancelGraceTimer); job.cancelGraceTimer = null; } job.stream = null; job.status = status; job.finishedAt = Date.now(); job.result = result; const owner = sessions.get(job.sessionId); const terminal = owner?.terminals.get(job.terminalId); if (terminal && terminal.current_job_id === job.id) { terminal.busy = false; terminal.current_job_id = null; } appendEvent(job, "status", { status }); appendEvent(job, "end", { status, ...result }); pruneCompletedJobs(); }
 function pruneCompletedJobs() {
   for (const session of sessions.values()) {
+    // job.events duplicate the captured stdout/stderr per chunk; once a job has been
+    // finished for a while its SSE subscribers are gone, so shed the copies early.
+    const now = Date.now();
+    for (const job of session.jobs.values()) {
+      if (job.finishedAt && job.events.length && now - job.finishedAt > 60_000) job.events.length = 0;
+    }
     const finished = [...session.jobs.values()].filter((job) => job.finishedAt).sort((a, b) => a.finishedAt - b.finishedAt);
     const jobBytes = (job) => (job.stdoutBytes ?? Buffer.byteLength(job.stdout, "utf8")) + (job.stderrBytes ?? Buffer.byteLength(job.stderr, "utf8"));
     let total = 0;
@@ -605,7 +689,9 @@ function streamJobEvents(request, response, job) {
   };
   const pump = () => {
     for (const event of job.events) send(event);
-    if (job.finishedAt && cursor >= job.lastEvent) closeStream();
+    // pruned events mean there is nothing left to replay for a finished job;
+    // without this a stale Last-Event-ID would spin the keep-alive loop forever.
+    if (job.finishedAt && (cursor >= job.lastEvent || !job.events.length)) closeStream();
   };
   timer = setInterval(() => {
     if (closed) return;
@@ -613,6 +699,7 @@ function streamJobEvents(request, response, job) {
     catch { closeStream(); return; }
     pump();
   }, 1500);
+  timer.unref?.();
   const onClose = () => { if (closed) return; closed = true; if (timer) clearInterval(timer); try { response.destroy(); } catch {} };
   request.once("close", onClose);
   response.once("error", onClose);
@@ -713,6 +800,22 @@ function closeSftp(sftp) {
   pool.idle.push({ sftp, idleAt: Date.now() });
   pool.ensureSweep();
 }
+// ssh2 can return `false` from sftp.close without ever invoking the callback once the
+// channel is dead; awaiting the raw callback would hang the HTTP handler forever and
+// keep the finally below it (stall-guard clearInterval, pool return) from ever running.
+function closeSftpHandle(sftp, handle) {
+  // Channel already dead: ssh2 would return false without ever calling the callback.
+  const pool = sftp?._rcbPool;
+  if (pool && !pool.live.has(sftp)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => { if (settled) return; settled = true; clearTimeout(timer); sftp.removeListener("close", finish); resolve(); };
+    const timer = setTimeout(finish, 2000);
+    timer.unref?.();
+    sftp.once("close", finish);
+    try { sftp.close(handle, () => finish()); } catch { finish(); }
+  });
+}
 function closeSftpPool(session) {
   const pool = session.sftpPool;
   if (!pool) return;
@@ -789,7 +892,7 @@ async function filePreview(session, relative) {
     const truncated = size > bytes;
     return { path: safe, size, truncated, content: decodeTextPreview(buffer.subarray(0, bytes), truncated) };
   } finally {
-    await new Promise((resolve) => sftp.close(handle, () => resolve()));
+    await closeSftpHandle(sftp, handle);
     closeSftp(sftp);
   }
 }
@@ -812,7 +915,7 @@ async function fileTail(session, relative, maxBytes = MAX_TEXT_PREVIEW_BYTES) {
     }
     return { path: safe, size, truncated: start > 0, content: bytes ? decodeTextPreview(buffer.subarray(0, bytes), start > 0) : "" };
   } finally {
-    await new Promise((resolve) => sftp.close(handle, () => resolve()));
+    await closeSftpHandle(sftp, handle);
     closeSftp(sftp);
   }
 }
@@ -822,7 +925,7 @@ async function fileWrite(session, relative, content) {
   const { sftp, result: handle } = await sftpCall(session, "open", safe, "w");
   const buffer = Buffer.from(content, "utf8");
   try { if (buffer.length) await new Promise((resolve, reject) => sftp.write(handle, buffer, 0, buffer.length, 0, (error) => error ? reject(error) : resolve())); }
-  finally { await new Promise((resolve) => sftp.close(handle, () => resolve())); closeSftp(sftp); }
+  finally { await closeSftpHandle(sftp, handle); closeSftp(sftp); }
   return { path: safe, written: true, bytes: Buffer.byteLength(content, "utf8") };
 }
 async function fileUpload(session, relative, request, query) {
@@ -856,19 +959,22 @@ async function fileUpload(session, relative, request, query) {
     const received = await sftpWritePipelined(sftp, handle, request, { startOffset: resumeOffset, onProgress: () => { lastProgress = Date.now(); } });
     const finalSize = resumeOffset + received;
     if (totalSize != null && finalSize !== totalSize) throw new Error(`size mismatch: got ${finalSize}, expected ${totalSize}`);
-    try { await new Promise((resolve) => sftp.close(handle, () => resolve())); } finally { handle = null; }
+    try { await closeSftpHandle(sftp, handle); } finally { handle = null; }
     if (Number.isFinite(headerMtime) && headerMtime > 0) { const date = new Date(headerMtime); try { await sftpUtimesP(sftp, partPath, date, date); } catch {} }
     await sftpRenameAtomic(sftp, partPath, safe);
     void sweepStaleParts(session, posixDirname(safe)).catch(() => {});
     return { path: safe, uploaded: true, bytes: received, resumed_from: resumeOffset || null };
   } catch (error) {
-    try { if (handle) await new Promise((resolve) => sftp.close(handle, () => resolve())); } catch {}
+    if (guard) { clearInterval(guard); guard = null; }
+    try { if (handle) await closeSftpHandle(sftp, handle); } catch {}
     handle = null;
-    if (!keepPart) { try { await sftpUnlinkP(sftp, partPath); } catch {} }
+    // Best-effort part cleanup: skip on a dead channel (the callback would never
+    // fire); orphaned parts are swept by sweepStaleParts anyway.
+    if (!keepPart && (!sftp._rcbPool || sftp._rcbPool.live.has(sftp))) { try { await sftpUnlinkP(sftp, partPath); } catch {} }
     throw error;
   } finally {
     if (guard) clearInterval(guard);
-    if (handle) { try { await new Promise((resolve) => sftp.close(handle, () => resolve())); } catch {} }
+    if (handle) { try { await closeSftpHandle(sftp, handle); } catch {} }
     closeSftp(sftp);
   }
 }
@@ -920,6 +1026,7 @@ async function fileWalk(session, relative) {
   const files = [];
   let truncated = false;
   let rootMissing = false;
+  let skippedNames = 0;
   const visit = async (absDir, relPrefix, depth) => {
     if (truncated || depth > 16 || files.length >= 20000) { if (files.length >= 20000) truncated = true; return; }
     let entries;
@@ -927,6 +1034,10 @@ async function fileWalk(session, relative) {
     catch { if (depth === 0) rootMissing = true; return; }
     for (const entry of entries) {
       if (truncated || files.length >= 20000) { if (files.length >= 20000) truncated = true; return; }
+      // Remote filenames are untrusted input on the download path: they become local
+      // path segments client-side. A POSIX-legal name containing `\`, `/`, NUL, or a
+      // Windows drive/ADS colon must never enter the transfer plan.
+      if (!entry.filename || /[\\/\0:]/.test(entry.filename) || entry.filename === "." || entry.filename === "..") { skippedNames += 1; continue; }
       const rel = relPrefix ? `${relPrefix}/${entry.filename}` : entry.filename;
       if (sensitivePart.test(rel)) continue;
       if (entry.filename.includes(".rcb-part-") || entry.filename.endsWith(".rcbpart")) continue;
@@ -937,7 +1048,7 @@ async function fileWalk(session, relative) {
     }
   };
   try { await visit(root, "", 0); } finally { closeSftp(sftp); }
-  return { root, files, truncated, exists: !rootMissing };
+  return { root, files, truncated, exists: !rootMissing, skipped_names: skippedNames };
 }
 async function fileDownload(session, relative, request, response) {
   const safe = safeRelative(relative);
@@ -978,7 +1089,7 @@ async function fileDownload(session, relative, request, response) {
     try {
       const written = await sftpReadPipelined(sftp, handle, response, { startOffset: start, length, onProgress: () => { lastProgress = Date.now(); } });
       if (written !== length) throw new Error("download truncated");
-    } finally { try { await new Promise((resolve) => sftp.close(handle, () => resolve())); } catch {} }
+    } finally { try { await closeSftpHandle(sftp, handle); } catch {} }
     // The pipelined engine only writes; without an explicit end() the response
     // never completes (and a zero-length body never even flushes the headers).
     await new Promise((resolve) => { if (response.writableEnded) resolve(); else response.end(resolve); });
@@ -1018,8 +1129,11 @@ async function fileDelete(session, relative) {
   return { path: safe, type: stat.isDirectory() ? "directory" : "file", deleted: true };
 }
 
-const transferStore = new SftpTusStore({ metadataDir: path.join(dataDir, "transfers"), getSession, safeRelative, openSftp, closeSftp });
-const tusServer = new TusServer({
+let transferStore = null;
+let tusServer = null;
+if (tusEnabled) {
+  transferStore = new SftpTusStore({ metadataDir: path.join(dataDir, "transfers"), getSession, safeRelative, openSftp, closeSftp });
+  tusServer = new TusServer({
   // The public path the browser talks to; @tus/server builds Location from this, so it
   // must be reachable WITHOUT the internal session key (the merge dropped the old
   // bridge-api Location rewrite that used to paper over this).
@@ -1031,14 +1145,24 @@ const tusServer = new TusServer({
   exposedHeaders: ["Location", "Tus-Resumable", "Tus-Version", "Tus-Extension", "Upload-Offset", "Upload-Length", "Upload-Metadata"],
   disableTerminationForFinishedUploads: true,
   postReceiveInterval: 1000,
-  onIncomingRequest: (request, uploadId) => authorizeTusRequest(request, uploadId, { getSession, transferStore }),
-  onUploadCreate: async (_request, upload) => {
+  onIncomingRequest: (request, uploadId) => authorizeTusRequest(request, uploadId, {
+    getSession,
+    transferStore,
+    // @tus/server hands us a Web Request (srvx wrapper), not the Node IncomingMessage:
+    // _rcbViaPublicApi and request.headers.cookie do not exist there. tus is mounted
+    // exclusively on the public entry, so check the recovery cookie directly.
+    authorizeBrowser: (session, webRequest) => recoverSessions(sessions, String(webRequest.headers.get?.("cookie") || "")).some((candidate) => candidate.id === session.id),
+  }),
+  onUploadCreate: async (request, upload) => {
     if (!Number.isFinite(Number(upload.size)) || Number(upload.size) < 0) throw { status_code: 400, body: "Upload-Length is required" };
     if (!upload.metadata?.session || !upload.metadata?.path) throw { status_code: 400, body: "session and path metadata are required" };
+    // Client-supplied metadata must name the session that authenticated this request,
+    // or a listed session id could redirect bytes onto another host.
+    if (upload.metadata.session !== request.headers.get("x-rcb-session")) throw { status_code: 403, body: "upload metadata session does not match the authenticated session" };
     return {};
   },
 });
-
+}
 function publicSessionMutationAllowed(session, request) {
   // Session-scoped mutations arriving over the key-free public /api/v1 entry must
   // present the browser recovery cookie that maps to THIS session; key-authed
@@ -1082,9 +1206,19 @@ const server = http.createServer(async (request, response) => {
       // must come from a real cockpit page. Browsers send Origin on same-origin
       // POST/DELETE but not on GET, so Origin is only required for mutating calls;
       // Sec-Fetch-Site must be same-origin whenever the header exists.
-      const credentialSensitive = request.method === "POST" && url.pathname === "/api/v1/sessions" || url.pathname.startsWith("/api/v1/credentials");
+      const credentialSensitive = request.method === "POST" && url.pathname === "/api/v1/sessions"
+        || url.pathname.startsWith("/api/v1/credentials")
+        || url.pathname === "/api/v1/host-keys/trust";
       const needsOrigin = request.method !== "GET" && request.method !== "HEAD";
       if (credentialSensitive && ((needsOrigin && !origin) || fetchSite !== "same-origin")) return json(response, 403, { error: "browser session required for credential operations" });
+      // Origin/Sec-Fetch-Site are forgeable by non-browser clients, so the
+      // credential/session-creation routes additionally require the cockpit token
+      // (node-data/cockpit.token, profile-protected): other local processes and
+      // other Windows users cannot present it, while the bootstrap URL carries it
+      // to the browser exactly once.
+      if (credentialSensitive && !(await cockpitTokenValid(request, url))) {
+        return json(response, 401, { error: "cockpit token required — bind this browser with `Token open`, or paste node-data/cockpit.token into the cockpit prompt", code: "cockpit_token_required" });
+      }
       // Marker for the per-session mutation handlers: this request arrived over
       // the key-free public entry, so session-scoped mutations must additionally
       // present the browser recovery cookie that maps to the target session.
@@ -1272,9 +1406,9 @@ const server = http.createServer(async (request, response) => {
       if (request.method === "GET" && suffix === "proxy") return json(response, 200, proxyInfo(session));
       if (request.method === "POST" && suffix === "proxy") { const proxy = await ensureProxy(session); return json(response, 201, { ...proxyInfo(session), proxy: { host: proxy.host, port: proxy.port, scheme: "socks5h" } }); }
       if (request.method === "DELETE" && suffix === "proxy") { await closeProxy(session); return json(response, 200, proxyInfo(session)); }
-      if (request.method === "GET" && suffix === "transfers") return json(response, 200, { transfers: await transferStore.listForSession(session) });
+      if (request.method === "GET" && suffix === "transfers") return json(response, 200, { transfers: transferStore ? await transferStore.listForSession(session) : [] });
       const transferMatch = suffix.match(/^transfers\/([^/]+)$/);
-      if (transferMatch && request.method === "DELETE") return json(response, 200, await transferStore.discardForSession(transferMatch[1], session));
+      if (transferMatch && request.method === "DELETE") return json(response, 200, transferStore ? await transferStore.discardForSession(transferMatch[1], session) : { discarded: true });
       if (request.method === "POST" && suffix === "terminals") return json(response, 201, createTerminal(session, () => id("term")));
       if (request.method === "GET" && suffix === "files") return json(response, 200, await fileList(session, url.searchParams.get("path") || "."));
       if (request.method === "GET" && suffix === "files/preview") return json(response, 200, await filePreview(session, url.searchParams.get("path") || ""));
@@ -1322,7 +1456,32 @@ const server = http.createServer(async (request, response) => {
 // rely on the per-transfer 60s no-progress stall guards instead.
 server.requestTimeout = 0;
 server.headersTimeout = 60000;
-server.listen(port, "127.0.0.1", () => process.stdout.write(`${JSON.stringify({ ok: true, mode: "ssh-session-daemon", url: `http://127.0.0.1:${server.address().port}` })}\n`));
+server.listen(port, "127.0.0.1", () => {
+  const base = `http://127.0.0.1:${server.address().port}`;
+  process.stdout.write(`${JSON.stringify({ ok: true, mode: "ssh-session-daemon", url: base })}\n`);
+  // Bootstrap URL: carries the cockpit token once; the browser stores it and keeps
+  // working across restarts (the token file persists). One human-readable line.
+  const bootstrapUrl = `${base}/?token=${cockpitToken}`;
+  process.stdout.write(`cockpit bootstrap (open once per browser): ${bootstrapUrl}\n`);
+  // Interactive console = a human at the keyboard: open the bootstrap URL for them so
+  // first-run needs no copy/paste at all. Piped starts (WMI, agent sandboxes) stay
+  // silent — an agent restart must never pop a browser window.
+  const openCockpit = options["open-cockpit"] !== undefined
+    ? !["0", "false", "no"].includes(String(options["open-cockpit"]).toLowerCase())
+    : Boolean(process.stdout.isTTY);
+  if (openCockpit) {
+    try {
+      const opener = process.platform === "win32" ? [path.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe"), bootstrapUrl]
+        : process.platform === "darwin" ? ["open", bootstrapUrl]
+        : ["xdg-open", bootstrapUrl];
+      const child = spawn(opener[0], opener.slice(1), { stdio: "ignore", detached: true });
+      // A missing opener binary surfaces as an async "error" event, not a sync throw;
+      // without this handler first-run on a headless box would crash the bridge.
+      child.on("error", () => {});
+      child.unref();
+    } catch {}
+  }
+});
 let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;

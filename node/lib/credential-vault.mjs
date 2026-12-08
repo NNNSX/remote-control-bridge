@@ -51,7 +51,11 @@ export function createCredentialVault(dataDir) {
         try { raw = await fs.readFile(vaultPath, "utf8"); }
         catch (error) {
           if (error?.code !== "ENOENT") {
-            process.stderr.write(`${JSON.stringify({ ts: new Date().toISOString(), event: "credential_vault_load_failed", message: error?.message || String(error) })}\n`);
+            // Transient read failure (AV lock, EACCES): retry on the next call.
+            // Memoizing an empty cache here would let the next put() overwrite the
+            // whole vault and wipe every saved password.
+            loadPromise = null;
+            throw credentialError("credential_vault_unreadable", `credential vault unreadable: ${error?.message || error}`, 503);
           }
           return;
         }
@@ -131,8 +135,12 @@ export function createCredentialVault(dataDir) {
       const blob = await dpapi("protect", Buffer.from(String(password), "utf8").toString("base64"), credentialEntropy(target.host, target.port, target.username).toString("base64"));
       const now = new Date().toISOString();
       const existing = cache.entries[key];
-      cache.entries[key] = { host: target.host, port: target.port, username: target.username, auth_method: authMethod === "key" ? "key" : "password", fingerprint: fingerprint || existing?.fingerprint || null, blob_b64: blob, created_at: existing?.created_at || now, updated_at: now, last_used_at: existing?.last_used_at || null };
-      await persist();
+      const next = { host: target.host, port: target.port, username: target.username, auth_method: authMethod === "key" ? "key" : "password", fingerprint: fingerprint || existing?.fingerprint || null, blob_b64: blob, created_at: existing?.created_at || now, updated_at: now, last_used_at: existing?.last_used_at || null };
+      cache.entries[key] = next;
+      try { await persist(); }
+      // Roll back only if our write is still the live value: a concurrent successful
+      // mutation to the same key must not be clobbered by this failure's stale copy.
+      catch (error) { if (cache.entries[key] === next) { if (existing) cache.entries[key] = existing; else delete cache.entries[key]; } throw error; }
       return key;
     },
     async getPassword(key) {
@@ -147,8 +155,11 @@ export function createCredentialVault(dataDir) {
       await loadOnce();
       const entry = cache.entries[key];
       if (!entry) return;
-      entry.last_used_at = new Date().toISOString();
-      await persist();
+      const previous = entry.last_used_at;
+      const nextTs = new Date().toISOString();
+      entry.last_used_at = nextTs;
+      try { await persist(); }
+      catch (error) { if (entry.last_used_at === nextTs) entry.last_used_at = previous; throw error; }
     },
     async list() {
       await loadOnce();
@@ -156,9 +167,13 @@ export function createCredentialVault(dataDir) {
     },
     async delete(key) {
       await loadOnce();
-      if (!cache.entries[key]) return false;
+      const removed = cache.entries[key];
+      if (!removed) return false;
       delete cache.entries[key];
-      await persist();
+      try { await persist(); }
+      // Only restore if nothing recreated the key meanwhile (a concurrent successful
+      // put must not be clobbered by this failure's stale copy).
+      catch (error) { if (!(key in cache.entries)) cache.entries[key] = removed; throw error; }
       return true;
     },
   };

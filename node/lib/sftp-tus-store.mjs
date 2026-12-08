@@ -23,6 +23,21 @@ function allowsOverwrite(record) {
   return record.overwrite === true || record.metadata?.overwrite === "true";
 }
 
+// ssh2 can return `false` from sftp.close without invoking the callback on a dead
+// channel; cap the wait so a tus handler cannot hang forever.
+function closeSftpHandle(sftp, handle) {
+  const pool = sftp?._rcbPool;
+  if (pool && !pool.live.has(sftp)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => { if (settled) return; settled = true; clearTimeout(timer); sftp.removeListener("close", finish); resolve(); };
+    const timer = setTimeout(finish, 2000);
+    timer.unref?.();
+    sftp.once("close", finish);
+    try { sftp.close(handle, () => finish()); } catch { finish(); }
+  });
+}
+
 // Tus metadata lives on the host; payload bytes stay on the remote SFTP server.
 export class SftpTusStore extends DataStore {
   constructor({ metadataDir, getSession, safeRelative, openSftp, closeSftp }) {
@@ -108,8 +123,9 @@ export class SftpTusStore extends DataStore {
       if (await this.exists(sftp, target) && !overwrite) throw conflict("target file already exists");
       await this.mkdirp(sftp, target);
       const handle = await new Promise((resolve, reject) => sftp.open(part, "wx", 0o644, (error, value) => error ? reject(error) : resolve(value)));
-      await new Promise((resolve) => sftp.close(handle, () => resolve()));
+      await closeSftpHandle(sftp, handle);
     } finally { this.closeSftp(sftp); }
+    void this.pruneExpiredRecords().catch(() => {});
     const record = { id: file.id, size: file.size, offset: 0, metadata, overwrite, session_id: sessionId, host: session.host, port: session.port, username: session.username, target, part, creation_date: file.creation_date || new Date().toISOString(), completed: false };
     file.storage = { type: "sftp", path: part };
     if (Number(file.size) === 0) {
@@ -173,11 +189,33 @@ export class SftpTusStore extends DataStore {
   }
 
   async declareUploadLength(id, length) { const record = await this.readRecord(id); record.size = length; await this.writeRecord(record); }
-  async deleteExpired() { return 0; }
+  async deleteExpired() { return this.pruneExpiredRecords(); }
   getExpiration() { return 0; }
+
+  // Rate-limited (once per hour) sweep of records past the 7-day retention window;
+  // called opportunistically from create() and listing so abandoned metadata cannot
+  // accumulate forever.
+  async pruneExpiredRecords() {
+    await this.ready;
+    const now = Date.now();
+    if (now - (this._lastPruneAt || 0) < 3600000) return 0;
+    this._lastPruneAt = now;
+    const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+    let pruned = 0;
+    for (const file of await fs.readdir(this.metadataDir)) {
+      if (!file.endsWith(".json")) continue;
+      try {
+        const record = JSON.parse(await fs.readFile(path.join(this.metadataDir, file), "utf8"));
+        const created = Date.parse(record.creation_date || "");
+        if (created > 0 && created < cutoff) { await this.deleteRecord(record.id); pruned += 1; }
+      } catch {}
+    }
+    return pruned;
+  }
 
   async listForSession(session) {
     await this.ready;
+    await this.pruneExpiredRecords().catch(() => {});
     const result = [];
     for (const file of await fs.readdir(this.metadataDir)) {
       if (!file.endsWith(".json")) continue;

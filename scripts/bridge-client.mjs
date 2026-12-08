@@ -321,7 +321,12 @@ async function waitJob({ jobId, options, flags }) {
   });
   if (!timedOut) {
     print(full ? result : compactJob(result, maxChars));
-    return 0;
+    // Exit-code contract (README/PLAYBOOK): 0 = remote success, 1 = failure.
+    // A terminal fetch alone is not success: failed/timed_out/cancelled jobs and
+    // non-zero remote exit codes must exit 1 so callers can branch on them.
+    const exitStatus = result?.exit_status;
+    const success = result?.status === "completed" && (exitStatus === 0 || exitStatus == null);
+    return success ? 0 : 1;
   }
   const summary = full ? { ...(result ?? {}), wait_timeout: true } : { ...compactJob(result, maxChars), wait_timeout: true };
   print(summary);
@@ -702,6 +707,7 @@ function localWalkSafe(root, excludes) {
 async function remoteWalk(remoteDir, session, quiet) {
   const result = await request(withSession(`/api/v1/agent/files/walk?path=${encodeURIComponent(remoteDir)}`, session));
   if (result?.truncated && !quiet) process.stderr.write(`warning: remote walk truncated at 20000 files under ${result?.root}\n`);
+  if (Number(result?.skipped_names) > 0 && !quiet) process.stderr.write(`warning: skipped ${result.skipped_names} remote entries with path-unsafe names (contain backslash, slash, colon, or NUL) under ${result?.root}\n`);
   return { files: Array.isArray(result?.files) ? result.files : [], exists: result?.exists !== false };
 }
 
@@ -711,8 +717,27 @@ function joinRemote(dir, rel) {
   return `${clean}/${rel}`;
 }
 
-function joinLocal(dir, rel) {
-  return path.join(dir, ...String(rel).split('/'));
+function joinLocal(dir, rel, { untrusted = false } = {}) {
+  // For downloads the remote tree is untrusted input: a POSIX-legal name can carry
+  // `\`, `..`, or NTFS-ADS colons that would escape the target directory on Windows
+  // (mkdirSync for the parent runs BEFORE the server sees the remote path). Uploads
+  // walk the local filesystem, so only containment applies there.
+  const root = path.resolve(dir);
+  const segments = String(rel).split('/');
+  if (untrusted) {
+    for (const segment of segments) {
+      if (!segment || segment === '.' || segment === '..' || /[\\:\0]/.test(segment) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(segment)) {
+        throw new Error(`refusing unsafe remote path segment: ${JSON.stringify(segment)}`);
+      }
+    }
+  }
+  const joined = path.resolve(root, ...segments);
+  const rootPrefix = (root.endsWith(path.sep) ? root : root + path.sep).toLowerCase();
+  const joinedLower = joined.toLowerCase();
+  if (joinedLower !== root.toLowerCase() && !joinedLower.startsWith(rootPrefix)) {
+    throw new Error(`refusing local path outside the target directory: ${joined}`);
+  }
+  return joined;
 }
 
 function planAction({ policy, peer, file }) {
@@ -772,9 +797,9 @@ async function transferBatch({ direction, localPath, remotePath, session, opts }
       cursor += 1;
       if (index >= tasks.length) return;
       const task = tasks[index];
-      const localTarget = joinLocal(localPath, task.file.path);
-      const remoteTarget = joinRemote(remotePath, task.file.path);
       try {
+        const localTarget = joinLocal(localPath, task.file.path, { untrusted: direction === 'download' });
+        const remoteTarget = joinRemote(remotePath, task.file.path);
         if (direction === 'upload') {
           await doUpload({ localPath: localTarget, remotePath: remoteTarget, session, opts, progress: fileProgress });
         } else {

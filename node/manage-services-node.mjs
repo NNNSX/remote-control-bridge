@@ -2,6 +2,7 @@
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -15,11 +16,97 @@ const dataDir = path.resolve(values["data-dir"] || path.join(root, "node-data"))
 const persistentTaskArgs = values["persistent-tasks"] ? ["--persistent-tasks", String(values["persistent-tasks"])] : [];
 const remoteTaskDeletionArgs = values["remote-task-deletion"] ? ["--remote-task-deletion", String(values["remote-task-deletion"])] : [];
 const sshKeyAuthArgs = values["enable-ssh-key-auth"] !== undefined ? ["--enable-ssh-key-auth", ...(String(values["enable-ssh-key-auth"]).startsWith("--") ? [] : [String(values["enable-ssh-key-auth"])])] : args.includes("--enable-ssh-key-auth") ? ["--enable-ssh-key-auth"] : [];
-const config = { Server: { script: "sessiond.mjs", port: Number(values["port"] || 8877), extra: ["--data-dir", dataDir, ...persistentTaskArgs, ...remoteTaskDeletionArgs, ...sshKeyAuthArgs] } };
+// sessiond's stdio is always piped here, so it cannot sense a human console itself:
+// when THIS manage process is interactive (start-services.cmd, manual cmd runs) pass
+// --open-cockpit explicitly so first-run bootstrap opens the browser. WMI/headless
+// starts have no TTY and stay silent. Override: --open-cockpit 0|1.
+const openCockpitArgs = values["open-cockpit"] !== undefined ? ["--open-cockpit", String(values["open-cockpit"])] : process.stdout.isTTY ? ["--open-cockpit", "1"] : [];
+const config = { Server: { script: "sessiond.mjs", port: Number(values["port"] || 8877), extra: ["--data-dir", dataDir, ...persistentTaskArgs, ...remoteTaskDeletionArgs, ...sshKeyAuthArgs, ...openCockpitArgs] } };
+// Unknown actions must error, not fall into the restart branch: a typo like
+// `manage bogus-service` (service arg defaulting to All) used to silently stop+start
+// the live service. Guard runs before any side effects (no mkdir on typos).
+const knownActions = ["status", "start", "stop", "restart", "token"];
+if (!knownActions.includes(action.toLowerCase())) { console.error(`unknown action: ${action} (known: ${knownActions.join(", ")})`); process.exit(2); }
 await fs.mkdir(dataDir, { recursive: true });
+// `Token rotate|status` manages node-data/cockpit.token (the cockpit bootstrap
+// secret). The value is never printed — sessiond picks up a rotation via the file's
+// mtime, so no restart is needed.
+if (action.toLowerCase() === "token") {
+  const tokenPath = path.join(dataDir, "cockpit.token");
+  const subcommand = (args[1] && !args[1].startsWith("--") ? args[1] : "status").toLowerCase();
+  if (subcommand === "rotate") {
+    const tokenTmp = `${tokenPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    await fs.writeFile(tokenTmp, crypto.randomBytes(32).toString("base64url"), { encoding: "utf8", mode: 0o600 });
+    await fs.rename(tokenTmp, tokenPath).catch(async (error) => { try { await fs.unlink(tokenTmp); } catch {} throw error; });
+    console.log("cockpit token rotated (value never printed).");
+    console.log("browsers must re-bootstrap: run `Token open`, or paste the new node-data/cockpit.token contents in the cockpit prompt");
+    console.log(`token file: ${tokenPath}`);
+  } else if (subcommand === "open") {
+    // `--browser chrome|msedge|firefox|...` pops the tab in a SPECIFIC browser (via
+    // cmd start's registered-app resolution) — the default browser is not always the
+    // one the user actually uses, and binding is per-browser. The name goes through
+    // cmd.exe /c, so it must be a strict app name: any shell metacharacter or
+    // flag-shaped value (e.g. a swallowed "--data-dir") is rejected before spawn.
+    // Validated first, before any file reads — fail fast on bad arguments.
+    const rawBrowser = values["browser"];
+    if (args.includes("--browser") && (!rawBrowser || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(String(rawBrowser)))) {
+      console.error("--browser must be a simple app name (e.g. chrome, msedge, firefox)");
+      process.exit(2);
+    }
+    let value;
+    try { value = (await fs.readFile(tokenPath, "utf8")).trim(); }
+    catch { console.error("cockpit token missing; start the service first"); process.exit(1); }
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(value)) { console.error("cockpit token file invalid; run `Token rotate` or restart the service"); process.exit(1); }
+    const port = Number(values["port"] || 8877);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) { console.error("--port must be an integer between 1024 and 65535"); process.exit(2); }
+    const base = `http://127.0.0.1:${port}`;
+    const url = `${base}/?token=${value}`;
+    const browserName = rawBrowser ? String(rawBrowser) : null;
+    const opener = browserName
+      ? (process.platform === "win32"
+          ? [path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"), "/c", "start", "", browserName, url]
+          : process.platform === "darwin" ? ["open", "-a", browserName, url]
+          : [browserName, url])
+      : process.platform === "win32" ? [path.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe"), url]
+      : process.platform === "darwin" ? ["open", url]
+      : ["xdg-open", url];
+    const child = spawn(opener[0], opener.slice(1), { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
+    console.log(browserName ? `cockpit opened in ${browserName} (bootstrap URL not printed)` : "cockpit opened in your default browser (bootstrap URL not printed)");
+  } else if (subcommand === "status") {
+    try { const stat = await fs.stat(tokenPath); console.log(`cockpit token: present (updated ${stat.mtime.toISOString()})`); }
+    catch { console.log("cockpit token: missing (sessiond generates one at next start)"); }
+  } else { console.error("unknown token subcommand (known: rotate, open, status)"); process.exit(2); }
+  process.exit(0);
+}
 const services = selectedRaw.toLowerCase() === "all" ? ["Server"] : Object.keys(config).filter((name) => name.toLowerCase() === selectedRaw.toLowerCase());
 if (!services.length) { console.error(`unknown service: ${selectedRaw} (known: ${Object.keys(config).join(", ")}, All)`); process.exit(2); }
 const file = (name) => path.join(dataDir, `node-${name.toLowerCase()}.pid.json`);
+// Serialized size-capped log writer: rotates to `.1` at maxBytes so each stream stays <=16 MiB forever.
+function createRotatingLogger(logPath, maxBytes = 8 * 1024 * 1024) {
+  let size = 0;
+  try { size = fsSync.statSync(logPath).size; } catch {}
+  let chain = Promise.resolve();
+  return (chunk) => {
+    // `.catch` (not a .then rejection slot): a failed write must neither become an
+    // unhandled rejection in this console anchor (which would take sessiond down)
+    // nor skip the next queued chunk.
+    chain = chain.then(async () => {
+      if (size + chunk.length > maxBytes) {
+        try { await fs.rename(logPath, `${logPath}.1`); size = 0; }
+        catch (error) {
+          if (error?.code === "ENOENT") size = 0;
+          // `.1` or the log is locked (AV scanner, open editor): truncate the active
+          // log instead so the disk bound holds even while rename keeps failing.
+          else { try { await fs.truncate(logPath, 0); size = 0; } catch {} }
+        }
+      }
+      await fs.appendFile(logPath, chunk);
+      size += chunk.length;
+    }).catch(() => {});
+  };
+}
 async function read(name) { try { return JSON.parse(await fs.readFile(file(name), "utf8")); } catch { return null; } }
 function alive(pid) { if (!pid) return false; try { process.kill(Number(pid), 0); return true; } catch { return false; } }
 function healthRequest(name) {
@@ -75,8 +162,10 @@ async function start(name) {
   // Keep piped stdio: the manage process must stay alive as the service's
   // console anchor — a fast-exiting parent takes the spawned child down with it.
   const child = spawn(process.execPath, [path.join(nodeDir, item.script), "--port", String(item.port), ...item.extra], { stdio: ["ignore", "pipe", "pipe"], detached: false });
-  child.stdout.on("data", (chunk) => fs.appendFile(path.join(dataDir, `node-${name.toLowerCase()}.stdout.log`), chunk).catch(() => {}));
-  child.stderr.on("data", (chunk) => fs.appendFile(path.join(dataDir, `node-${name.toLowerCase()}.stderr.log`), chunk).catch(() => {}));
+  const writeStdout = createRotatingLogger(path.join(dataDir, `node-${name.toLowerCase()}.stdout.log`));
+  const writeStderr = createRotatingLogger(path.join(dataDir, `node-${name.toLowerCase()}.stderr.log`));
+  child.stdout.on("data", writeStdout);
+  child.stderr.on("data", writeStderr);
   if (!(await waitReady(name, child))) {
     if (child.exitCode === null) { try { process.kill(child.pid); } catch {} }
     throw new Error(`${name} failed to become ready; see ${path.join(dataDir, `node-${name.toLowerCase()}.stderr.log`)}. If an untracked orphan holds the port, it may have answered the probe while the new child exited (EADDRINUSE); re-run start to hit the port pre-check.`);

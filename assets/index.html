@@ -34,6 +34,14 @@
     <div id="dashboard" class="dashboard"></div>
   </main>
   <div id="drawerMask" class="drawer-mask"></div>
+  <div id="cockpitTokenPrompt" class="drawer-mask token-prompt" hidden>
+    <div class="token-card" role="dialog" aria-modal="true" aria-label="绑定本机浏览器">
+      <h2 class="form-title">绑定本机浏览器</h2>
+      <p id="cockpitTokenHint" class="token-hint">首次使用需绑定本机浏览器：在项目目录的终端运行 node node/manage-services-node.mjs Token open，会自动打开已授权的页面；也可以直接粘贴 node-data/cockpit.token 文件的内容。绑定一次即可，之后重启服务、重启电脑都无需再做。</p>
+      <label>令牌<input id="cockpitTokenInput" type="password" autocomplete="off" spellcheck="false"></label>
+      <div class="commands"><button id="cockpitTokenSave" class="btn primary" type="button">保存并重试</button><button id="cockpitTokenCancel" class="btn ghost" type="button">取消</button></div>
+    </div>
+  </div>
   <aside id="connectDrawer" class="connect-drawer" aria-label="连接主机">
     <form id="connectForm" class="connection-form">
       <h2 class="form-title">连接远程服务器</h2>
@@ -51,7 +59,7 @@
       <div class="commands"><button id="connect" class="btn primary" type="submit">连接并读取状态</button><button id="closeDrawer" class="btn ghost drawer-close" type="button">取消</button></div>
       <div id="connectNotice" class="connect-notice" role="status" aria-live="polite"></div>
     </form>
-    <div class="connection-note">连接配置只保存在浏览器本地（不含密码）；勾选「记住密码」时，密码经 Windows DPAPI 加密后存入本机服务数据目录，只能由本机当前 Windows 用户通过本驾驶舱解密重连，Agent 与命令行永远接触不到。支持同时连接多台主机，在顶部胶囊条切换。</div>
+    <div class="connection-note">连接配置只保存在浏览器本地（不含密码）；勾选「记住密码」时，密码经 Windows DPAPI 加密后存入本机服务数据目录，只属于本机的这台浏览器，Agent 与命令行永远接触不到。绑定一次后长期有效，重启服务、重启电脑都无需再做。支持同时连接多台主机，在顶部胶囊条切换。</div>
   </aside>
   <script src="/app.js"></script>
 </body>

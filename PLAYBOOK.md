@@ -37,6 +37,7 @@ Hard limits at a glance (2026-12-08):
 | Signal | Meaning | Action |
 | --- | --- | --- |
 | `HTTP 403: no Agent-authorized SSH session...` | Service is HEALTHY; no authorized session exists (after restart, or Agent toggle off) | WAITING STATE — never restart the service. Ask the user to reconnect at `http://127.0.0.1:8877` or re-enable Agent |
+| `401 cockpit_token_required` | This browser has not been bound yet (fresh install, new browser profile, cleared localStorage, or a recent `Token rotate`) | User action only, one command: `node node\manage-services-node.mjs Token open` pops an already-authenticated tab (agents never run it, read, or relay the token). Binding persists across restarts |
 | `bridge unavailable` / `ECONNREFUSED` | Service process down | `manage-services-node.mjs status`; if `stopped`, start via WMI per `SKILL.md`, then user reconnects |
 | Transfer retries exhausted (transient) | Link hiccup mid-stream | Check for partial progress, rerun the same command (resumes); if it keeps breaking, lower `--parallel` or split the job |
 | Fatal transfer error (`ENOSPC`/`EACCES`/`ENOENT`/400/size mismatch) | Real constraint hit | Stop; read-only diagnostics first (remote disk space, path, permissions), then report |

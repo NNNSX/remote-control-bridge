@@ -36,7 +36,7 @@ Browser (cockpit UI)          Local agent (CLI client)
              SSH/SFTP servers (any host)
 ```
 
-- **Cockpit UI** (`/`): light single-screen dashboard — per-host GPU/CPU/memory status, connect drawer, agent toggle. Read-only.
+- **Cockpit UI** (`/`): light single-screen dashboard — per-host GPU/CPU/memory status, connect drawer, agent toggle. Monitoring is read-only; session, credential, and agent-toggle actions go through the drawer and top bar.
 - **Public API** (`/api/v1`): `Origin`/`Sec-Fetch-Site`/`Content-Type` guarded, route-whitelisted.
 - **Internal API** (`/internal/v1`): shared-key guarded (`node-data/sessiond.key`, never leaves the machine).
 - **Control plane** (`node/lib/control-plane.mjs`): in-process grant store for per-host agent authorization (`node-data/control_grants.json`).
@@ -59,7 +59,9 @@ cd node && npm install && cd ..
 start-services.cmd        :: or the WMI pattern in SKILL.md for agent sandboxes
 ```
 
-Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. Passwords are never saved in plaintext. If you check "Remember password" (off by default), a Windows DPAPI (CurrentUser) encrypted copy is stored locally so you can reconnect in one click after a drop or restart; leave it unchecked if you prefer re-entering passwords on restart.
+`start-services.cmd` runs the service in that console; the console is the service's anchor — closing the window stops the bridge (keep it minimized, or use the WMI pattern for a detached start).
+
+Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. The very first run binds this browser by itself: an interactive start (`start-services.cmd`) opens an already-authenticated tab for you; after a headless start, run `node node\manage-services-node.mjs Token open` once and it pops the same tab. The binding persists across restarts and reboots — there is nothing else to do, ever. To un-bind all browsers (e.g. before handing the machine to someone else), run `node node\manage-services-node.mjs Token rotate`; browsers re-bind with a single `Token open`. Passwords are never saved in plaintext. If you check "Remember password" (off by default), a Windows DPAPI (CurrentUser) encrypted copy is stored locally so you can reconnect in one click after a drop or restart; leave it unchecked if you prefer re-entering passwords on restart.
 
 Then drive everything through the bundled client:
 
@@ -75,7 +77,7 @@ Exit codes: `0` success · `1` failure (read stdout JSON) · `2` usage error · 
 
 ## Security model
 
-- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are DPAPI-encrypted (`CurrentUser`) at rest in `node-data/credentials.v1.json` and used only when you reconnect from the browser cockpit — never exposed to the bundled client or the agent API. DPAPI protects against other Windows users and offline disk theft; it does not protect against malware running as the same Windows user.
+- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are DPAPI-encrypted (`CurrentUser`) at rest in `node-data/credentials.v1.json` and used only when you reconnect from the browser cockpit — never exposed to the bundled client or the agent API. Password reconnect, session creation, and credential management additionally require the cockpit token (`node-data/cockpit.token`, stored inside your user profile), so other local processes and other Windows users cannot trigger them even with forged browser headers. Two honest limits: malware running as the same Windows user can read both the token and the service key (and is out of scope — it already owns the machine), and everything else on the public API (status polling, agent routes) is reachable by any local process by design.
 - The agent can only act through the client and only on hosts where the user enabled the agent toggle.
 - Remote paths are validated (`safeRelative`): no `..`, no backslashes, no `.ssh`/`.git`/`.env*`, no NUL. Relative paths anchor at `$HOME`; POSIX absolute paths pass through.
 - Session-scoped mutations arriving over the key-free public API (Agent toggle, session close) additionally require the browser's `HttpOnly` recovery cookie for that session — a local process cannot flip the Agent switch on a host the user never enabled it for, and agent-disabled hosts are absent from the session listing.

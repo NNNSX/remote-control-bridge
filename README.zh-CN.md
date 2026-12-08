@@ -36,7 +36,7 @@
                 SSH/SFTP 服务器（任意主机）
 ```
 
-- **驾驶舱 UI**（`/`）：浅色单屏仪表盘——逐主机 GPU/CPU/内存状态、连接抽屉、Agent 开关。只读。
+- **驾驶舱 UI**（`/`）：浅色单屏仪表盘——逐主机 GPU/CPU/内存状态、连接抽屉、Agent 开关。监控为只读；会话、凭据与 Agent 开关操作通过抽屉和顶栏完成。
 - **公共 API**（`/api/v1`）：`Origin`/`Sec-Fetch-Site`/`Content-Type` 三重防护 + 路由白名单。
 - **内部 API**（`/internal/v1`）：共享密钥防护（`node-data/sessiond.key`，永不离开本机）。
 - **控制面**（`node/lib/control-plane.mjs`）：进程内授权存储，管理逐主机 Agent 授权（`node-data/control_grants.json`）。
@@ -59,7 +59,9 @@ cd node && npm install && cd ..
 start-services.cmd        :: Agent 沙箱环境请用 SKILL.md 中的 WMI 启动模式
 ```
 
-打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份 Windows DPAPI（CurrentUser）加密副本，掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
+`start-services.cmd` 在当前控制台里运行服务，这个控制台就是服务的锚——关掉窗口即停止桥（可以最小化，或者改用 SKILL.md 的 WMI 分离启动）。
+
+打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。第一次运行会自动完成浏览器绑定：交互式启动（`start-services.cmd`）会替你打开一个已授权的标签页；无头启动之后，运行一次 `node node\manage-services-node.mjs Token open`，同样弹出这个标签页。绑定跨重启、跨关机长期有效——除此之外没有任何要做的。想让所有浏览器解绑（比如把机器交给别人之前），运行 `node node\manage-services-node.mjs Token rotate`，之后浏览器用一次 `Token open` 重新绑定。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份 Windows DPAPI（CurrentUser）加密副本，掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
 
 然后通过内置客户端执行一切操作：
 
@@ -75,7 +77,7 @@ node scripts/bridge-client.mjs download --dir --remote /data0/runs/out --local .
 
 ## 安全模型
 
-- 仅绑定回环地址；仓库与本机磁盘上除 `node-data/`（git 忽略、仅限本机）外不含任何凭据。可选保存的密码以 DPAPI（`CurrentUser`）加密存放在 `node-data/credentials.v1.json`，仅在你通过驾驶舱重连时由服务端解密使用，内置客户端和 Agent API 永远接触不到。DPAPI 可防御其他 Windows 用户与离线磁盘窃取；**不能**防御以同一 Windows 用户身份运行的恶意程序。
+- 仅绑定回环地址；仓库与本机磁盘上除 `node-data/`（git 忽略、仅限本机）外不含任何凭据。可选保存的密码以 DPAPI（`CurrentUser`）加密存放在 `node-data/credentials.v1.json`，仅在你通过驾驶舱重连时由服务端解密使用，内置客户端和 Agent API 永远接触不到。密码重连、建连和凭据管理还要求驾驶舱令牌（`node-data/cockpit.token`，存放在你的用户目录内），其他本地进程和其他 Windows 用户即使伪造浏览器请求头也无法触发。两点如实说明：以同一 Windows 用户身份运行的恶意程序能同时读到令牌和服务密钥（这类程序本已完全控制你的账户，不在防御范围）；公开 API 的其余部分（状态轮询、Agent 路由）按设计对本机所有进程开放。
 - 代理只能通过客户端行动，且只能在用户开启 Agent 开关的主机上行动。
 - 远端路径经校验（`safeRelative`）：禁止 `..`、反斜杠、`.ssh`/`.git`/`.env*`、NUL。相对路径锚定 `$HOME`；POSIX 绝对路径直接透传。
 - 经免密公共 API 到达的会话级变更（Agent 开关、关闭会话）额外要求该会话的浏览器 `HttpOnly` 恢复 Cookie——本地进程无法对用户从未授权的主机翻转 Agent 开关，未授权主机也不会出现在会话列表中。

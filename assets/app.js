@@ -2,10 +2,77 @@ const state = { session: null, activeSessionId: null, sessions: new Map(), switc
 const $ = (selector) => document.querySelector(selector);
 const PROFILE_STORAGE_KEY = "remote-control-bridge.connection-profiles.v1";
 const ACTIVE_SESSION_STORAGE_KEY = "remote-control-bridge.active-session.v1";
+const COCKPIT_TOKEN_STORAGE_KEY = "remote-control-bridge.cockpit-token.v1";
 
-async function request(path, options) {
+// Bootstrap: the startup URL carries the cockpit token once (?token=…); store it and
+// strip it from the address bar so it does not linger in history or screen shares.
+let memoryCockpitToken = "";
+(function bootstrapCockpitToken() {
+  const params = new URLSearchParams(location.search);
+  const supplied = params.get("token");
+  if (supplied && /^[A-Za-z0-9_-]{32,128}$/.test(supplied)) {
+    memoryCockpitToken = supplied;
+    try { localStorage.setItem(COCKPIT_TOKEN_STORAGE_KEY, supplied); } catch {}
+    params.delete("token");
+    const rest = params.toString();
+    try { history.replaceState(null, "", location.pathname + (rest ? `?${rest}` : "") + location.hash); } catch {}
+    return;
+  }
+  try { memoryCockpitToken = localStorage.getItem(COCKPIT_TOKEN_STORAGE_KEY) || ""; } catch {}
+})();
+
+function cockpitToken() {
+  // localStorage first: after a rotate + `Token open`, an old tab that has not been
+  // reloaded must not keep preferring its stale in-memory copy.
+  try {
+    const stored = localStorage.getItem(COCKPIT_TOKEN_STORAGE_KEY);
+    if (stored) return stored;
+  } catch {}
+  return memoryCockpitToken;
+}
+
+// One pending prompt at a time; the promise resolves with the saved token or null.
+let cockpitTokenPrompt = null;
+function promptForCockpitToken() {
+  if (cockpitTokenPrompt) return cockpitTokenPrompt.promise;
+  $("#cockpitTokenPrompt").hidden = false;
+  $("#cockpitTokenInput").focus();
+  let resolveFn = null;
+  const promise = new Promise((resolve) => { resolveFn = resolve; });
+  cockpitTokenPrompt = { promise, resolve: resolveFn };
+  return promise;
+}
+function cockpitTokenFinished() {
+  const pending = cockpitTokenPrompt;
+  cockpitTokenPrompt = null;
+  $("#cockpitTokenPrompt").hidden = true;
+  $("#cockpitTokenInput").value = "";
+  return pending;
+}
+
+// Cross-tab binding: the auto-open tab (or a `Token open` tab) writes localStorage;
+// every other tab of the same browser hears the storage event, adopts the token, and
+// dissolves a pending prompt automatically — the user never sees it.
+window.addEventListener("storage", (event) => {
+  if (event.key !== COCKPIT_TOKEN_STORAGE_KEY || !event.newValue || !/^[A-Za-z0-9_-]{32,128}$/.test(event.newValue)) return;
+  memoryCockpitToken = event.newValue;
+  const pending = cockpitTokenPrompt;
+  if (pending) { cockpitTokenFinished()?.resolve(event.newValue); showNotice("本机绑定已完成，正在继续…"); }
+});
+
+async function request(path, options, { tokenRetried = false } = {}) {
+  // Snapshot what this attempt sends: the retry decision must compare against the
+  // token that was actually rejected, not whatever is in storage right now —
+  // otherwise a stale/rotated token burns the one-shot retry on itself and the
+  // binding modal never opens.
+  const sentToken = cockpitToken();
+  const attempt = async () => {
+    const headers = new Headers(options?.headers || {});
+    if (sentToken) headers.set("x-rcb-cockpit-token", sentToken);
+    return fetch(path, { ...options, headers });
+  };
   let response;
-  try { response = await fetch(path, options); }
+  try { response = await attempt(); }
   catch (cause) {
     const error = new Error("无法连接本地 Bridge。请确认页面来自 http://127.0.0.1:8877/，且 Bridge 服务仍在运行。");
     error.cause = cause; throw error;
@@ -13,7 +80,21 @@ async function request(path, options) {
   let body;
   try { body = await response.json(); }
   catch (cause) { const error = new Error("本地 Bridge 返回了无效响应。"); error.cause = cause; throw error; }
-  if (!response.ok) { const error = new Error(body.error || `Request failed (${response.status})`); error.payload = body; error.status = response.status; throw error; }
+  if (!response.ok) {
+    // Credential/session-creation routes are gated by the cockpit token. Give a
+    // concurrently-binding tab a brief window to land the token before surfacing
+    // anything; then prompt once and transparently retry with the saved token
+    // (retry only once so a wrong token or disabled storage cannot loop forever).
+    if (body.code === "cockpit_token_required" && !tokenRetried) {
+      if (!sentToken) await new Promise((resolve) => setTimeout(resolve, 1500));
+      const current = cockpitToken();
+      if (current && current !== sentToken) return request(path, options, { tokenRetried: true });
+      $("#cockpitTokenHint").textContent = "首次使用需绑定本机浏览器：在项目目录的终端运行 node node/manage-services-node.mjs Token open，会自动打开已授权的页面；也可以直接粘贴 node-data/cockpit.token 文件的内容。绑定一次即可，之后重启服务、重启电脑都无需再做。";
+      const saved = await promptForCockpitToken();
+      if (saved) return request(path, options, { tokenRetried: true });
+    }
+    const error = new Error(body.error || `Request failed (${response.status})`); error.payload = body; error.status = response.status; throw error;
+  }
   return body;
 }
 
@@ -316,7 +397,10 @@ async function openSession(payload) {
       showNotice("已取消主机密钥信任；未建立连接。"); return false;
     }
     const code = error.payload?.code;
-    const credentialProblem = payload.use_saved_password && ![409].includes(error.status) || ["credential_unreadable", "credential_missing", "credential_crypto_timeout", "credential_crypto_unavailable"].includes(code);
+    // A pending cockpit-token gate is not a credential problem: reopening the drawer
+    // here would fire loadCredentials → another 401 → re-prompt the user who just
+    // cancelled. Let the notice path handle it.
+    const credentialProblem = code !== "cockpit_token_required" && (payload.use_saved_password && ![409].includes(error.status) || ["credential_unreadable", "credential_missing", "credential_crypto_timeout", "credential_crypto_unavailable"].includes(code));
     if (credentialProblem) {
       setDrawerOpen(true);
       $("#host").value = payload.host; $("#port").value = payload.port; $("#username").value = payload.username;
@@ -453,7 +537,21 @@ async function disconnect(targetId = state.activeSessionId) {
   if (ctx.agentEnabled && !window.confirm("该会话已对本地 Agent 授权，断开后 Agent 将无法继续使用此主机。确定断开？")) return;
   disconnecting.add(targetId);
   if (targetId === state.activeSessionId) stopSessionMachinery();
-  try { await request(`/api/v1/sessions/${encodeURIComponent(targetId)}`, { method: "DELETE" }); } catch (_) {}
+  let closed = true;
+  try {
+    await request(`/api/v1/sessions/${encodeURIComponent(targetId)}`, { method: "DELETE" });
+  } catch (error) {
+    // Only treat the session as gone on success or a definitive server-side "gone";
+    // a 403 (missing recovery cookie, e.g. localhost vs 127.0.0.1) must NOT drop the
+    // row — the SSH session and its Agent grant are still alive server-side.
+    closed = isSessionGoneError(error);
+    if (!closed) {
+      disconnecting.delete(targetId);
+      if (targetId === state.activeSessionId) scheduleMonitoring();
+      showNotice(`断开失败：${error?.message || "服务器拒绝"}（会话仍在运行）`);
+      return;
+    }
+  }
   disconnecting.delete(targetId);
   state.sessions.delete(targetId);
   const remaining = [...state.sessions.values()].sort((a, b) => b.createdAt - a.createdAt);
@@ -549,9 +647,19 @@ async function init() {
   if (!(await restoreActiveSession())) { $("#hostTitle").textContent = "尚未连接"; }
 }
 
-$("#connectForm").addEventListener("submit", connect); $("#authMethod").addEventListener("change", updateAuthMethod); $("#refresh").addEventListener("click", () => refresh({ manual: true })); $("#refreshInterval").addEventListener("change", updateRefreshSchedule); $("#pauseMonitoring").addEventListener("click", toggleMonitoringPause); $("#agentEnabled").addEventListener("change", toggleAgent); $("#disconnect").addEventListener("click", () => disconnect()); $("#addHost").addEventListener("click", () => setDrawerOpen(true)); $("#closeDrawer").addEventListener("click", () => setDrawerOpen(false)); $("#drawerMask").addEventListener("click", () => setDrawerOpen(false)); document.addEventListener("keydown", (event) => { if (event.key === "Escape") setDrawerOpen(false); }); $("#sessionList").addEventListener("click", (event) => { const disconnectButton = event.target.closest("[data-session-disconnect]"); if (disconnectButton) { disconnect(disconnectButton.dataset.sessionDisconnect); return; } const item = event.target.closest("[data-session-switch]"); if (item) switchSession(item.dataset.sessionSwitch); }); $("#sessionList").addEventListener("keydown", (event) => { if (!["Enter", " "].includes(event.key)) return; if (event.target.closest("[data-session-disconnect]")) return; const item = event.target.closest("[data-session-switch]"); if (item) { event.preventDefault(); switchSession(item.dataset.sessionSwitch); } }); $("#savedProfile").addEventListener("change", applyProfile); $("#deleteProfile").addEventListener("click", deleteProfile);
+$("#connectForm").addEventListener("submit", connect); $("#authMethod").addEventListener("change", updateAuthMethod); $("#refresh").addEventListener("click", () => refresh({ manual: true })); $("#refreshInterval").addEventListener("change", updateRefreshSchedule); $("#pauseMonitoring").addEventListener("click", toggleMonitoringPause); $("#agentEnabled").addEventListener("change", toggleAgent); $("#disconnect").addEventListener("click", () => disconnect()); $("#addHost").addEventListener("click", () => setDrawerOpen(true)); $("#closeDrawer").addEventListener("click", () => setDrawerOpen(false)); $("#drawerMask").addEventListener("click", () => setDrawerOpen(false)); document.addEventListener("keydown", (event) => { if (event.key !== "Escape") return; if (cockpitTokenPrompt) { cockpitTokenFinished()?.resolve(null); } else setDrawerOpen(false); }); $("#sessionList").addEventListener("click", (event) => { const disconnectButton = event.target.closest("[data-session-disconnect]"); if (disconnectButton) { disconnect(disconnectButton.dataset.sessionDisconnect); return; } const item = event.target.closest("[data-session-switch]"); if (item) switchSession(item.dataset.sessionSwitch); }); $("#sessionList").addEventListener("keydown", (event) => { if (!["Enter", " "].includes(event.key)) return; if (event.target.closest("[data-session-disconnect]")) return; const item = event.target.closest("[data-session-switch]"); if (item) { event.preventDefault(); switchSession(item.dataset.sessionSwitch); } }); $("#savedProfile").addEventListener("change", applyProfile); $("#deleteProfile").addEventListener("click", deleteProfile);
 for (const field of ["host", "port", "username"]) $("#" + field).addEventListener("input", updateSavedPasswordUi);
 $("#forgetSavedPassword").addEventListener("click", () => { const key = credentialKey($("#host").value.trim(), Number($("#port").value || 22), $("#username").value.trim()); if (key && window.confirm("删除该主机已保存的加密密码？删除后需重新输入密码。")) void forgetCredential(key); });
+$("#cockpitTokenSave").addEventListener("click", () => {
+  const value = $("#cockpitTokenInput").value.trim();
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(value)) { $("#cockpitTokenHint").textContent = "令牌格式不正确：请先运行 Token open 自动绑定，或粘贴 node-data/cockpit.token 文件的完整内容。"; return; }
+  memoryCockpitToken = value;
+  try { localStorage.setItem(COCKPIT_TOKEN_STORAGE_KEY, value); } catch {}
+  cockpitTokenFinished()?.resolve(value);
+  showNotice("驾驶舱令牌已保存");
+});
+$("#cockpitTokenCancel").addEventListener("click", () => { cockpitTokenFinished()?.resolve(null); });
+$("#cockpitTokenInput").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); $("#cockpitTokenSave").click(); } });
 $("#savedHosts").addEventListener("click", (event) => {
   const forget = event.target.closest("[data-forget-cred]");
   if (forget) { if (window.confirm("删除该主机已保存的加密密码？")) void forgetCredential(forget.dataset.forgetCred); return; }
