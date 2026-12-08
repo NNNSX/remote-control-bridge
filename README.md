@@ -1,5 +1,7 @@
 # Remote Control Bridge
 
+English | [简体中文](README.zh-CN.md)
+
 A loopback-only bridge that gives local AI agents (Codex/Qoder skills and similar CLI agents) **controlled, auditable access to a remote SSH server**: host monitoring, remote command jobs, and file upload/download — without ever letting the agent open its own SSH connection or see a password.
 
 The bridge owns the SSH session. The agent talks to a local HTTP API; the server enforces authorization, path confinement, and output bounds.
