@@ -46,8 +46,8 @@ Hard limits at a glance (2026-12-08):
 - Always run `sessions` first; with two hosts online pass `--session <id-prefix>` explicitly on every command. Session prefixes CHANGE after any restart/reconnect — re-derive them, never reuse remembered prefixes.
 - Restarting the service drops ALL host sessions at once (passwords are never persisted) and invalidates every session id. Never restart to fix a single-host issue — check the triage table above first.
 - Approval matrix:
-  - **Just do it**: read-only queries (status/ls/tail/preview/run of read-only commands), `--dry-run`, WMI start when `status` already confirms `stopped`.
-  - **Explain impact, get approval first**: uploads/downloads that write remote/local data, overwriting existing files, service stop/restart, remote packing/cleanup, stopping training processes.
+  - **Just do it**: read-only queries (status/ls/tail/preview/run of read-only commands), `--dry-run`, `proxy status`, `proxy close`, WMI start when `status` already confirms `stopped`.
+  - **Explain impact, get approval first**: uploads/downloads that write remote/local data, overwriting existing files, `proxy open` / `run --proxy` / `submit --proxy` (opens an unauthenticated SOCKS listener on the remote loopback — close it right after), service stop/restart, remote packing/cleanup, stopping training processes.
   - **Never**: direct `ssh`/`scp`/`sftp`, hand-written HTTP bypassing the client, reading or listing anything under `node-data/`, killing processes by name substring.
 
 ## 5. Symptom → Cause → Fix
@@ -62,9 +62,12 @@ Hard limits at a glance (2026-12-08):
 | `--dir --verify` extremely slow | One remote `sha256sum` job per file | Drop `--verify`; verify only key files individually |
 | Batch of thousands of small files far slower than bandwidth math | Per-file RTT latency dominates (~0.2–0.3 s each) | `--parallel 3–4`, sub-batch, or approved packing |
 | Leftover `.rcbpart` / `.rcbpart.meta` after interrupt | ≥ 50 MiB parts kept on purpose | Rerun the same command to resume, or add `--no-resume` to start over |
+| `--proxy` job fails with "Missing dependencies for SOCKS support" | Remote Python stack lacks PySocks/socksio (curl/git work natively without it) | Upload the wheels and `pip install --no-index`; or stick to curl/git for proxied access |
+| Proxied site unreachable while the local browser reaches it | The tunnel dials from the local machine via raw TCP and ignores the Windows system proxy | Enable TUN mode on the local VPN/proxy client for those sites |
+| Proxy CONNECT refused for a target you expected to work | Target resolved to loopback/private/link-local/NAT64 ranges | Working as designed (SSRF guard) — only public internet destinations are dialable |
 
 ## 6. Maintenance Rules
 
 - Size cap: keep this file under ~150 lines (hard ceiling 180). Over that means implementation detail or SKILL.md duplication crept in — cut, do not append.
-- Sync triggers: changed `bridge-client.mjs` (retry rules, exit codes, defaults, exclude semantics) → re-check §2 and §5. Changed `sessiond.mjs` (walk cap, pool size, path rules, part retention) → re-check §1. New transfer mode (e.g. future tar stream) or a significant rate change → update §1 decision tree and the verified date. Service architecture / WMI / CLI basics changes go to `SKILL.md` only.
+- Sync triggers: changed `bridge-client.mjs` (retry rules, exit codes, defaults, exclude semantics, proxy commands) → re-check §2 and §5. Changed `sessiond.mjs` (walk cap, pool size, path rules, part retention, proxy lifecycle) → re-check §1 and §5. New transfer mode (e.g. future tar stream) or a significant rate change → update §1 decision tree and the verified date. Service architecture / WMI / CLI basics changes go to `SKILL.md` only.
 - The "Last verified against code" line records only dates confirmed by measurement or review — no changelog.

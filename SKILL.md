@@ -27,7 +27,7 @@ node node\manage-services-node.mjs start  Server --data-dir <skill-root>\node-da
 node node\manage-services-node.mjs stop   Server --data-dir <skill-root>\node-data
 ```
 
-Always pass `--data-dir <skill-root>\node-data` explicitly (it is also the default, but be explicit anyway). The single port defaults to 8877; override with `--port <n>`. Service output appends to `node-data/node-server.stderr.log` and `node-data/node-server.stdout.log`.
+Always pass `--data-dir <skill-root>\node-data` explicitly (it is also the default, but be explicit anyway). The single port defaults to 8877; override with `--port <n>`. SSH key authentication (`auth_method: "key"` connections) is DISABLED by default; enable only deliberately with `--enable-ssh-key-auth` or `RCB_ENABLE_SSH_KEY_AUTH=1` — never enable it just to work around a connect failure. Service output appends to `node-data/node-server.stderr.log` and `node-data/node-server.stdout.log`.
 
 **Starting services from the agent sandbox (WMI rule)**: the agent shell kills its own process tree when a command ends, so services started directly die with it. Start them detached via WMI. The skill root is all-ASCII on purpose (no Chinese chars in the path), so a plain ASCII `.ps1` works:
 
@@ -70,6 +70,8 @@ node <skill-root>\scripts\bridge-client.mjs <operation> ...
 node <skill-root>\scripts\bridge-client.mjs status
 node <skill-root>\scripts\bridge-client.mjs sessions
 node <skill-root>\scripts\bridge-client.mjs run --command "hostname; nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader" --timeout-seconds 30
+node <skill-root>\scripts\bridge-client.mjs proxy status|open|close
+node <skill-root>\scripts\bridge-client.mjs run --proxy --command "pip install some-package" --timeout-seconds 120
 node <skill-root>\scripts\bridge-client.mjs wait --job-id <job-id>
 node <skill-root>\scripts\bridge-client.mjs cancel --job-id <job-id>
 node <skill-root>\scripts\bridge-client.mjs ls --path /data0/some/dir
@@ -82,6 +84,8 @@ node <skill-root>\scripts\bridge-client.mjs download --dir --remote /data0/.../d
 ```
 
 `run` = submit + wait in one call — prefer it for short read-only commands. `--session <id-prefix>` targets a specific session when several hosts are connected (default routes to the newest Agent-authorized session). Upload/download of remote state are MUTATING operations: follow the mutating-work rules first.
+
+SOCKS reverse proxy: `run`/`submit --proxy` opens an SSH-reverse-forwarded SOCKS5 listener on the remote loopback and injects `ALL_PROXY/HTTP_PROXY/HTTPS_PROXY/PIP_PROXY=socks5h://127.0.0.1:<port>` into that job only — DNS resolves on the local machine, so a host without outbound internet can `pip install`, `git` push/pull, or complete token-based account logins through this machine's network. `proxy status|open|close` manages the forward manually (open is idempotent). The forward stays open after the job — always run `proxy close` when done: the listener is unauthenticated and on multi-user hosts other local users could use the tunnel. Python tooling on the remote needs PySocks/socksio for `socks5h://`; big files/datasets do NOT go through the tunnel — transfer them with `upload`/`download`. Details: `PLAYBOOK.md` §4–§5.
 
 Transfer behavior (since 2026-12-07, requires the transfer-upgrade service build): transfers run on raw `node:http` requests (no undici 300s timeout) through the server's SFTP pipelined engine (32 KiB chunks x 24 concurrency) — roughly 20-40x faster than the old stop-and-wait path on 30-50 ms RTT links. Uploads and downloads are resumable by default: uploads track a deterministic upload id and a remote `.rcb-part-<id>` file (offset re-probed via upload-status; `--no-resume` disables); downloads keep a local `<file>.rcbpart` sidecar and issue an HTTP `Range` request on retry. Transient failures auto-retry (default 3, `--retries N`, backoff 2/4/8 s) with offset re-probe; fatal errors (401/403/404, ENOSPC/EACCES/ENOENT, size mismatch) fail immediately. Interrupting (Ctrl-C) keeps resumable parts and exits 130 — rerun the same command to continue. `--verify` compares local sha256 against remote `sha256sum` (Linux remotes; one run job per file). Batch mode (`--dir`) walks the source tree recursively, mirrors the structure into the target, supports `--parallel 1-6` (default 3), `--on-conflict update|overwrite|skip` (default update: transfer when size or mtime differs), repeatable `--exclude <glob>`, and `--dry-run`. Uploads preserve the local mtime on the remote file; downloads apply the remote mtime locally. Before transferring large files (> 50 MiB), directories (`--dir`), datasets, or handling transfer errors/retries, read `PLAYBOOK.md` §1–§2 and §5 (decision tree, hard limits, exit codes, quick fixes).
 

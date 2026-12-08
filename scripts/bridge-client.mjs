@@ -21,7 +21,7 @@ import crypto from 'node:crypto';
 const base = process.env.RCB_BRIDGE_URL || process.env.ZCODE_REMOTE_BRIDGE_URL || 'http://127.0.0.1:8877';
 const DEFAULT_MAX_CHARS = 12000;
 const DEFAULT_MAX_WAIT_SECONDS = 1800;
-const BOOLEAN_FLAGS = new Set(['full', 'quiet', 'verify', 'dry-run', 'no-resume', 'dir']);
+const BOOLEAN_FLAGS = new Set(['full', 'quiet', 'verify', 'dry-run', 'no-resume', 'dir', 'proxy']);
 const REPEATABLE_FLAGS = new Set(['exclude']);
 const RESUME_KEEP_THRESHOLD = 50 * 1024 * 1024;
 const TRANSFER_STALL_MS = 60000;
@@ -52,8 +52,9 @@ function usage(message) {
   node bridge-client.mjs status
   node bridge-client.mjs sessions
   node bridge-client.mjs run --command <shell-command> [--timeout-seconds <positive-int>]
-                             [--session <session-id-prefix>] [--full] [--quiet]
-  node bridge-client.mjs submit --command <shell-command> [--timeout-seconds <positive-int>] [--full]
+                             [--proxy] [--session <session-id-prefix>] [--full] [--quiet]
+  node bridge-client.mjs submit --command <shell-command> [--timeout-seconds <positive-int>] [--proxy] [--full]
+  node bridge-client.mjs proxy status|open|close [--session <session-id-prefix>]
   node bridge-client.mjs wait --job-id <job-id> [--interval-ms <positive-int>]
                               [--max-chars <positive-int>] [--max-wait <seconds>]
                               [--quiet] [--full]
@@ -94,6 +95,10 @@ function usage(message) {
   --exclude      batch glob to skip, repeatable (*, ?, ** supported; a pattern
                  without / matches the file name at any depth)
   --dry-run      batch mode: list planned transfers and exit without moving data
+  --proxy        run/submit: open the SOCKS reverse proxy for this job and inject
+                 socks5h proxy environment variables into the remote command
+                 (lets an offline host reach the internet through this machine;
+                 the forward stays open afterwards — close it with "proxy close")
 
   Interrupted transfers (Ctrl-C) keep resumable parts and exit 130; rerun the
   same command to continue where they left off.`);
@@ -839,6 +844,11 @@ async function transferSingle({ direction, localPath, remotePath, session, opts 
 async function main() {
   const [operation, ...rest] = process.argv.slice(2);
   if (!operation) usage();
+  let proxyAction = null;
+  if (operation === 'proxy') {
+    proxyAction = rest[0] && !rest[0].startsWith('--') ? rest.shift() : 'status';
+    if (!['status', 'open', 'close'].includes(proxyAction)) usage(`proxy action must be status, open, or close`);
+  }
   const { map: options, flags } = argsToMap(rest);
   const session = options.get('session');
 
@@ -856,10 +866,17 @@ async function main() {
     return;
   }
 
+  if (operation === 'proxy') {
+    const method = proxyAction === 'open' ? 'POST' : proxyAction === 'close' ? 'DELETE' : 'GET';
+    print(await request(withSession('/api/v1/agent/proxy', session), { method }));
+    return;
+  }
+
   if (operation === 'run' || operation === 'submit') {
     const command = options.get('command');
     if (!command) usage('--command is required');
     const payload = { command };
+    if (flags.has('proxy')) payload.proxy = true;
     if (options.has('timeout-seconds')) payload.timeout_seconds = positiveInt(options.get('timeout-seconds'), 'timeout-seconds');
     const created = await request(withSession('/api/v1/agent/commands', session), {
       method: 'POST',
@@ -872,6 +889,9 @@ async function main() {
       return;
     }
     process.exitCode = await waitJob({ jobId: created?.job_id, options, flags });
+    if (flags.has('proxy')) {
+      process.stderr.write(`bridge: socks proxy still open on the remote loopback; run "proxy close${session ? ` --session ${session}` : ''}" when done.\n`);
+    }
     return;
   }
 

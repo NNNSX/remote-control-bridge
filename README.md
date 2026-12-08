@@ -53,6 +53,7 @@ Then drive everything through the bundled client:
 ```bash
 node scripts/bridge-client.mjs status
 node scripts/bridge-client.mjs run --command "hostname; nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader" --timeout-seconds 30
+node scripts/bridge-client.mjs run --proxy --command "pip install some-package" --timeout-seconds 120   # offline host borrows this machine's internet
 node scripts/bridge-client.mjs upload  --local big-model.pt --remote /data0/runs/big-model.pt --verify
 node scripts/bridge-client.mjs download --dir --remote /data0/runs/out --local ./out --exclude '*.log' --dry-run
 ```
@@ -66,6 +67,7 @@ Exit codes: `0` success · `1` failure (read stdout JSON) · `2` usage error · 
 - Remote paths are validated (`safeRelative`): no `..`, no backslashes, no `.ssh`/`.git`/`.env*`, no NUL. Relative paths anchor at `$HOME`; POSIX absolute paths pass through.
 - Session-scoped mutations arriving over the key-free public API (Agent toggle, session close) additionally require the browser's `HttpOnly` recovery cookie for that session — a local process cannot flip the Agent switch on a host the user never enabled it for, and agent-disabled hosts are absent from the session listing.
 - SSH key authentication is disabled by default; the bridge only connects with passwords entered in the browser unless started with `--enable-ssh-key-auth` (or `RCB_ENABLE_SSH_KEY_AUTH=1`).
+- The SOCKS reverse proxy dials public internet targets from the local machine only (loopback/private/link-local/NAT64 ranges are refused) and DNS resolves locally; its remote listener is unauthenticated, so close it with `proxy close` right after use on shared hosts.
 - Blocking rules for agents live in [SKILL.md](SKILL.md) (hard rules: never direct ssh/scp/sftp, never read `node-data/`, never bypass the client) and [PLAYBOOK.md](PLAYBOOK.md) (approval matrix, failure triage, transfer decision tree).
 
 ## Documentation
