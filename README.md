@@ -2,19 +2,19 @@
 
 English | [简体中文](README.zh-CN.md)
 
-> **The missing trust boundary between local AI agents and your SSH servers.**
+> **Nothing to install on the remote — if you can SSH to it, your AI agent can use it.**
 
-Giving a CLI coding agent access to a remote GPU or dev server usually forces an ugly choice: hand the agent your SSH keys and hope nothing goes sideways, or copy-paste logs and commands by hand all day.
+The usual way to give a CLI coding agent access to a remote server is to install something there first: a daemon, an agent runtime, an MCP host. That is invasive — it must match the server's OS and libraries, often wants root, leaves software behind, and simply fails on locked-down, shared, or legacy machines.
 
-**Remote Control Bridge** separates who holds credentials from who runs tasks. *You* connect to your servers in a local browser cockpit and flip a per-host Agent switch; your local agent (Codex, Qoder, or any CLI skill) talks only to a constrained loopback HTTP API via a single bundled client — with enforced authorization, path confinement, bounded output, fast resumable SFTP, and an on-demand reverse proxy for offline hosts.
+**Remote Control Bridge** never touches the remote. The entire bridge is one zero-native-addon Node process on your machine; the server only ever sees ordinary SSH/SFTP traffic. You connect once in a local browser cockpit and flip a per-host Agent switch; your local agent (Codex, Qoder, or any CLI skill) talks only to a constrained loopback HTTP API via a single bundled client — enforced authorization, path confinement, bounded output, fast resumable SFTP, and an on-demand reverse proxy for offline hosts.
 
 ## Highlights
 
+- **Non-invasive by design: zero install on the remote.** Works with any SSH server you can reach — no daemon, no agent runtime, no OS/libc compatibility matrix, no root, nothing to uninstall later. Delete one local folder and every trace is gone.
 - **You own the SSH session, not the agent.** Log in through the browser cockpit and authorize hosts one by one; the agent can never open its own SSH connection, never sees a password or private key, and cannot enumerate hosts you left switched off.
 - **Hardened through 27+ independent adversarial review rounds.** Separate public, internal, and agent API surfaces, strict route whitelisting, `Origin`/`Sec-Fetch-Site` CSRF guards, `HttpOnly` browser recovery cookies for session mutations, path confinement, and default-off SSH key auth — with honest boundaries documented up front.
 - **Pipelined, resumable SFTP up to ~6× faster than stock streams.** Sliding-window transfers (32 KiB × 24 in flight) reach ~6 MB/s up and ~3 MB/s down over 30–50 ms links (vs ~1 MB/s stop-and-wait), with automatic offset resume, `--dir` sync, `--verify`, stall watchdogs, and no HTTP timeout cutoff on multi-hour transfers.
-- **On-demand SOCKS5 reverse proxy for offline servers.** Pass `--proxy` on a command so an internet-isolated host can `pip install`, `git push`, or complete account logins through your local machine's network — local DNS (`socks5h`), public destinations only (SSRF-guarded), closed right after use.
-- **One loopback process, zero native addons, 1-click reconnects.** Compact head+tail CLI output prevents agent terminal freezes, deterministic exit codes (`0/1/2/130`) keep automation predictable, and opt-in Windows DPAPI (`CurrentUser`) remember-password restores dropped or restarted hosts in one cockpit click.
+- **Extras that earn their keep.** An on-demand SOCKS5 reverse proxy lets internet-isolated hosts `pip install`, `git push`, or complete account logins through your local network (`socks5h` local DNS, SSRF-guarded, closed right after use); opt-in Windows DPAPI (`CurrentUser`) remember-password restores dropped or restarted hosts in one cockpit click.
 
 ## Trust boundary at a glance
 
