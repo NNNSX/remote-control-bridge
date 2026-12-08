@@ -2,28 +2,20 @@
 
 English | [简体中文](README.zh-CN.md)
 
-> **Nothing to install on the remote — if you can SSH to it, your AI agent can use it.**
+Let local AI agents (Codex, Qoder, or any CLI tool) monitor servers, run commands, and transfer files over plain SSH, without installing anything on the remote machine.
 
-The usual way to give a CLI coding agent access to a remote server is to install something there first: a daemon, an agent runtime, an MCP host. That is invasive — it must match the server's OS and libraries, often wants root, leaves software behind, and simply fails on locked-down, shared, or legacy machines.
+Most setups make you either install a daemon on the server (which needs matching OS libraries, often wants root, and fails on shared or locked-down hosts) or hand the agent your SSH keys. Remote Control Bridge runs as one local Node.js process on your machine with no native dependencies. To the server, it is just an ordinary SSH/SFTP client.
 
-**Remote Control Bridge** never touches the remote. The entire bridge is one zero-native-addon Node process on your machine; the server only ever sees ordinary SSH/SFTP traffic. You connect once in a local browser cockpit and flip a per-host Agent switch; your local agent (Codex, Qoder, or any CLI skill) talks only to a constrained loopback HTTP API via a single bundled client — enforced authorization, path confinement, bounded output, fast resumable SFTP, and an on-demand reverse proxy for offline hosts.
+You log in once through a local browser page (`http://127.0.0.1:8877`) and turn on an Agent switch for each host you want to share. From there, the agent only calls a small local CLI script. It never sees a password or private key, cannot open its own SSH connections, and cannot even see hosts you left off.
 
-## Highlights
+What it covers:
 
-- **Non-invasive by design: zero install on the remote.** Works with any SSH server you can reach — no daemon, no agent runtime, no OS/libc compatibility matrix, no root, nothing to uninstall later. Delete one local folder and every trace is gone.
-- **You own the SSH session, not the agent.** Log in through the browser cockpit and authorize hosts one by one; the agent can never open its own SSH connection, never sees a password or private key, and cannot enumerate hosts you left switched off.
-- **Hardened through 27+ independent adversarial review rounds.** Separate public, internal, and agent API surfaces, strict route whitelisting, `Origin`/`Sec-Fetch-Site` CSRF guards, `HttpOnly` browser recovery cookies for session mutations, path confinement, and default-off SSH key auth — with honest boundaries documented up front.
-- **Pipelined, resumable SFTP up to ~6× faster than stock streams.** Sliding-window transfers (32 KiB × 24 in flight) reach ~6 MB/s up and ~3 MB/s down over 30–50 ms links (vs ~1 MB/s stop-and-wait), with automatic offset resume, `--dir` sync, `--verify`, stall watchdogs, and no HTTP timeout cutoff on multi-hour transfers.
-- **Extras that earn their keep.** An on-demand SOCKS5 reverse proxy lets internet-isolated hosts `pip install`, `git push`, or complete account logins through your local network (`socks5h` local DNS, SSRF-guarded, closed right after use); opt-in Windows DPAPI (`CurrentUser`) remember-password restores dropped or restarted hosts in one cockpit click.
-
-## Trust boundary at a glance
-
-| Capability | Human (browser cockpit) | Bridge daemon (`127.0.0.1:8877`) | Local AI agent (`bridge-client.mjs`) |
-| --- | --- | --- | --- |
-| Enter / save / delete SSH passwords | Yes (opt-in Windows DPAPI) | Encrypts/decrypts via DPAPI (`CurrentUser`) on connect only | **Never** (no routes, no access to `node-data/`) |
-| Open or close SSH sessions | Yes (manual or 1-click saved reconnect) | Owns live `ssh2` transports | **Never** |
-| Toggle per-host Agent authorization | Yes (`HttpOnly` recovery-cookie gated) | Enforces scoped per-host grants | **Never** (agent-disabled hosts are hidden) |
-| Run jobs, monitor GPUs, transfer files, open `--proxy` | Monitor-only cockpit | Enforces path rules, output bounds, SSRF filter | Authorized hosts only, via bundled client |
+- Works on any server you can SSH into — nothing to install on the remote, and nothing to clean up later.
+- Transfers large files and directories over pipelined, resumable SFTP (~6 MB/s upload on 30–50 ms links, with optional SHA-256 verify and no HTTP timeouts).
+- Lets offline servers borrow your internet for `pip install`, `git push`, or logins via a single `--proxy` flag.
+- Keeps command output compact and exit codes predictable so noisy remote logs don't choke agent terminals.
+- Optionally saves encrypted passwords via Windows DPAPI so you can reconnect dropped or restarted hosts in one click from the browser.
+- Enforces path rules, session cookies, and per-host grants on the server side (audited over 27+ review rounds, with honest security limits documented below).
 
 ## Architecture
 
@@ -67,7 +59,7 @@ cd node && npm install && cd ..
 start-services.cmd        :: or the WMI pattern in SKILL.md for agent sandboxes
 ```
 
-Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. Passwords are never stored in plaintext — with the opt-in remember-password checkbox (off by default), a successful connect saves a Windows DPAPI (`CurrentUser`) encrypted copy that enables one-click reconnects from the cockpit after a drop or restart; without it, restarts require re-entering passwords.
+Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. Passwords are never saved in plaintext. If you check "Remember password" (off by default), a Windows DPAPI (CurrentUser) encrypted copy is stored locally so you can reconnect in one click after a drop or restart; leave it unchecked if you prefer re-entering passwords on restart.
 
 Then drive everything through the bundled client:
 
@@ -83,7 +75,7 @@ Exit codes: `0` success · `1` failure (read stdout JSON) · `2` usage error · 
 
 ## Security model
 
-- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are DPAPI-encrypted (`CurrentUser`) at rest in `node-data/credentials.v1.json`, readable only by the cockpit's browser-only routes — never by the bundled client or the agent API. DPAPI protects against other Windows users and offline disk theft; it does not protect against malware running as the same Windows user.
+- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are DPAPI-encrypted (`CurrentUser`) at rest in `node-data/credentials.v1.json` and used only when you reconnect from the browser cockpit — never exposed to the bundled client or the agent API. DPAPI protects against other Windows users and offline disk theft; it does not protect against malware running as the same Windows user.
 - The agent can only act through the client and only on hosts where the user enabled the agent toggle.
 - Remote paths are validated (`safeRelative`): no `..`, no backslashes, no `.ssh`/`.git`/`.env*`, no NUL. Relative paths anchor at `$HOME`; POSIX absolute paths pass through.
 - Session-scoped mutations arriving over the key-free public API (Agent toggle, session close) additionally require the browser's `HttpOnly` recovery cookie for that session — a local process cannot flip the Agent switch on a host the user never enabled it for, and agent-disabled hosts are absent from the session listing.
@@ -116,6 +108,6 @@ node-data/         NOT in the repo: session keys, grants, DPAPI-encrypted saved 
 
 ## Status
 
-Production-used daily since 2026-08; hardened through 27+ independent adversarial review rounds covering route whitelisting, CSRF, recovery-cookie session guards, SFTP channel pooling, transfer integrity, SSRF filtering, and DPAPI credential isolation. The cockpit UI, pipelined/resumable transfers, batch sync, SOCKS reverse proxy, and DPAPI saved-password reconnect shipped 2026-12-07/08.
+Used daily since 2026-08 and reviewed across 27+ audit rounds (route whitelist, CSRF, recovery-cookie guards, SFTP pooling, transfer resume, SSRF filter, and DPAPI storage). The current cockpit, pipelined transfers, batch sync, SOCKS reverse proxy, and saved-password reconnect shipped 2026-12-07/08.
 
 License: MIT.
