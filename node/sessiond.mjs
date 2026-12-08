@@ -87,20 +87,28 @@ try { cockpitTokenMtimeMs = (await fs.stat(cockpitTokenPath)).mtimeMs; } catch {
 // hammered requests cannot turn this into an IO amplifier; a wrong-token request
 // leaks nothing through it.
 let lastTokenStatAt = 0;
-async function refreshCockpitToken() {
+let tokenRefreshInFlight = null;
+function refreshCockpitToken() {
+  // Concurrent callers during an in-flight stat/read must share that refresh, not
+  // fall through the 250ms throttle onto the pre-rotation token (lastTokenStatAt is
+  // set before the awaits, so the throttle window already covers the read).
+  if (tokenRefreshInFlight) return tokenRefreshInFlight;
   const now = Date.now();
-  if (now - lastTokenStatAt < 250) return;
+  if (now - lastTokenStatAt < 250) return Promise.resolve();
   lastTokenStatAt = now;
-  try {
-    const stat = await fs.stat(cockpitTokenPath);
-    if (stat.mtimeMs !== cockpitTokenMtimeMs) {
-      const value = (await fs.readFile(cockpitTokenPath, "utf8")).trim();
-      if (/^[A-Za-z0-9_-]{32,128}$/.test(value)) {
-        cockpitToken = value;
-        cockpitTokenMtimeMs = stat.mtimeMs;
+  tokenRefreshInFlight = (async () => {
+    try {
+      const stat = await fs.stat(cockpitTokenPath);
+      if (stat.mtimeMs !== cockpitTokenMtimeMs) {
+        const value = (await fs.readFile(cockpitTokenPath, "utf8")).trim();
+        if (/^[A-Za-z0-9_-]{32,128}$/.test(value)) {
+          cockpitToken = value;
+          cockpitTokenMtimeMs = stat.mtimeMs;
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  })().finally(() => { tokenRefreshInFlight = null; });
+  return tokenRefreshInFlight;
 }
 async function cockpitTokenValid(request, urlObject) {
   await refreshCockpitToken();

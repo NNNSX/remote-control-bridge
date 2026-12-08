@@ -191,7 +191,6 @@ body:not(.is-connected) .drawer-close { display: none; }
 .token-prompt { opacity: 1; pointer-events: auto; display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 40; }
 .token-card { background: var(--surface, #fff); border: 1px solid var(--line, #d4d8de); border-radius: 12px; box-shadow: 0 10px 30px rgba(23, 36, 44, 0.06); padding: 20px; width: 420px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; gap: 10px; }
 .token-hint { margin: 0; color: var(--muted, #7a828e); font-size: 12px; line-height: 1.6; }
-.token-hint code { font-size: 11px; background: rgba(23, 36, 44, 0.06); border-radius: 4px; padding: 1px 4px; }
 .token-card label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #7a828e); }
 .token-card input { border: 1px solid var(--line, #d4d8de); border-radius: 8px; padding: 8px 10px; background: var(--surface, #fff); font-family: ui-monospace, monospace; font-size: 12px; }
 .token-card input:focus { outline: none; border-color: var(--teal, #0f8a8a); }

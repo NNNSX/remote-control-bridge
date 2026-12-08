@@ -61,7 +61,7 @@ start-services.cmd        :: Agent 沙箱环境请用 SKILL.md 中的 WMI 启动
 
 `start-services.cmd` 在当前控制台里运行服务，这个控制台就是服务的锚——关掉窗口即停止桥（可以最小化，或者改用 SKILL.md 的 WMI 分离启动）。
 
-打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。第一次运行会自动完成浏览器绑定：交互式启动（`start-services.cmd`）会替你打开一个已授权的标签页；无头启动之后，运行一次 `node node\manage-services-node.mjs Token open`，同样弹出这个标签页。绑定跨重启、跨关机长期有效——除此之外没有任何要做的。想让所有浏览器解绑（比如把机器交给别人之前），运行 `node node\manage-services-node.mjs Token rotate`，之后浏览器用一次 `Token open` 重新绑定。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份 Windows DPAPI（CurrentUser）加密副本，掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
+打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。第一次运行会自动完成浏览器绑定：交互式启动（`start-services.cmd`）会替你打开一个已授权的标签页；无头启动之后，运行一次 `node node\manage-services-node.mjs Token open`，同样弹出这个标签页（默认浏览器不是你常用的那个时，加 `--browser msedge` 这样的参数指定）。绑定跨重启、跨关机长期有效——除此之外没有任何要做的。想让所有浏览器解绑（比如把机器交给别人之前），运行 `node node\manage-services-node.mjs Token rotate`，之后浏览器用一次 `Token open` 重新绑定。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份 Windows DPAPI（CurrentUser）加密副本，掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
 
 然后通过内置客户端执行一切操作：
 

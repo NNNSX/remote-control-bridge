@@ -27,8 +27,16 @@ const config = { Server: { script: "sessiond.mjs", port: Number(values["port"] |
 // the live service. Guard runs before any side effects (no mkdir on typos).
 const knownActions = ["status", "start", "stop", "restart", "token"];
 if (!knownActions.includes(action.toLowerCase())) { console.error(`unknown action: ${action} (known: ${knownActions.join(", ")})`); process.exit(2); }
+// Like --browser, an --open-cockpit value must be a plain literal: a missing-value
+// flag before another option swallows that option's name as its value (e.g.
+// `--open-cockpit --data-dir X`), and sessiond then parses BOTH words as boolean
+// flags — enabling headless auto-open and overwriting data-dir with "true".
+if (args.includes("--open-cockpit") && values["open-cockpit"] !== undefined && !/^(0|1|true|false|yes|no)$/i.test(String(values["open-cockpit"]))) {
+  console.error("--open-cockpit expects an explicit 0 or 1 (e.g. --open-cockpit 1)");
+  process.exit(2);
+}
 await fs.mkdir(dataDir, { recursive: true });
-// `Token rotate|status` manages node-data/cockpit.token (the cockpit bootstrap
+// `Token rotate|open|status` manages node-data/cockpit.token (the cockpit bootstrap
 // secret). The value is never printed — sessiond picks up a rotation via the file's
 // mtime, so no restart is needed.
 if (action.toLowerCase() === "token") {
