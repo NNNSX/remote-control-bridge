@@ -234,41 +234,57 @@ function detachAgentGrant(session) {
   session.controlGrantExpiresAt = null;
 }
 async function closeProxy(session) {
-  const opening = session.proxyOpening;
-  if (opening) {
-    await Promise.race([opening.catch(() => null), new Promise((resolve) => setTimeout(resolve, 2000))]);
-  }
-  const proxy = session.proxy;
-  if (!proxy) return;
-  session.proxy = null;
-  session.client.removeListener("tcp connection", proxy.onConnection);
-  for (const channel of proxy.channels || []) { try { channel.destroy(); } catch {} }
-  proxy.channels.clear();
-  await new Promise((resolve) => {
-    let settled = false;
-    const finish = () => { if (settled) return; settled = true; clearTimeout(timer); resolve(); };
-    const timer = setTimeout(finish, 2000);
-    timer.unref?.();
-    try { session.client.unforwardIn("127.0.0.1", proxy.port, finish); } catch { finish(); }
-  });
+  session.proxyEpoch = (session.proxyEpoch || 0) + 1;
+  session.proxyClosingCount = (session.proxyClosingCount || 0) + 1;
+  try {
+    const opening = session.proxyOpening;
+    if (opening) {
+      let raceTimer;
+      const settled = await Promise.race([
+        opening.then(() => true, () => false),
+        new Promise((resolve) => { raceTimer = setTimeout(resolve, 2000); raceTimer.unref?.(); }),
+      ]);
+      clearTimeout(raceTimer);
+      if (!settled && session.proxyOpening === opening) session.proxyOpening = null;
+    }
+    const proxy = session.proxy;
+    if (!proxy) return;
+    session.proxy = null;
+    session.client.removeListener("tcp connection", proxy.onConnection);
+    for (const channel of proxy.channels || []) { try { channel.destroy(); } catch {} }
+    proxy.channels.clear();
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => { if (settled) return; settled = true; clearTimeout(timer); resolve(); };
+      const timer = setTimeout(finish, 2000);
+      timer.unref?.();
+      try { session.client.unforwardIn("127.0.0.1", proxy.port, finish); } catch { finish(); }
+    });
+  } finally { session.proxyClosingCount -= 1; }
 }
 async function ensureProxy(session) {
+  if (session.proxyClosingCount) throw new Error("proxy close in progress");
   if (session.proxy) return session.proxy;
   if (session.proxyOpening) return session.proxyOpening;
+  const epoch = session.proxyEpoch || 0;
   const opening = new Promise((resolve, reject) => {
-    const onConnection = (details, accept, rejectConnection) => {
-      if (!session.proxy || details.destPort !== session.proxy.port) return rejectConnection();
-      const channel = accept();
-      if (channel) {
-        const proxy = session.proxy;
-        proxy.channels.add(channel);
-        channel.once("close", () => proxy.channels.delete(channel));
-        handleSocksConnection(channel, (options) => net.connect(options));
-      }
-    };
-    session.client.on("tcp connection", onConnection);
     session.client.forwardIn("127.0.0.1", 0, (error, port) => {
-      if (error) { session.client.removeListener("tcp connection", onConnection); return reject(error); }
+      if (error) return reject(error);
+      if ((session.proxyEpoch || 0) !== epoch) {
+        try { session.client.unforwardIn("127.0.0.1", port, () => {}); } catch {}
+        return reject(new Error("proxy closed while opening"));
+      }
+      const onConnection = (details, accept, rejectConnection) => {
+        if (!session.proxy || details.destPort !== session.proxy.port) return rejectConnection();
+        const channel = accept();
+        if (channel) {
+          const proxy = session.proxy;
+          proxy.channels.add(channel);
+          channel.once("close", () => proxy.channels.delete(channel));
+          handleSocksConnection(channel, (options) => net.connect(options));
+        }
+      };
+      session.client.on("tcp connection", onConnection);
       session.proxy = { host: "127.0.0.1", port, onConnection, channels: new Set() };
       resolve(session.proxy);
     });
@@ -1174,7 +1190,7 @@ const server = http.createServer(async (request, response) => {
       const connection = await connectSsh(data);
       try {
         const firstTerminalId = id("term");
-        const session = { id: id("session"), client: connection.client, host: data.host, port: Number(data.port || 22), username: data.username, fingerprint: connection.fingerprint, jobs: new Map(), terminals: new Map([[firstTerminalId, { terminal_id: firstTerminalId, index: 1, busy: false, current_job_id: null, jobs: [] }]]), agentEnabled: false, controlGrantId: null, controlGrantExpiresAt: null, agentRenewTimer: null };
+        const session = { id: id("session"), client: connection.client, host: data.host, port: Number(data.port || 22), username: data.username, fingerprint: connection.fingerprint, jobs: new Map(), terminals: new Map([[firstTerminalId, { terminal_id: firstTerminalId, index: 1, busy: false, current_job_id: null, jobs: [] }]]), agentEnabled: false, controlGrantId: null, controlGrantExpiresAt: null, agentRenewTimer: null, proxyEpoch: 0, proxyClosingCount: 0 };
         const authorization = await control.authorize(sessionBinding(session));
         session.agentEnabled = Boolean(authorization.authorized && agentGrantScopes.every((scope) => authorization.grant?.scopes?.includes(scope)));
         session.controlGrantId = session.agentEnabled ? authorization.grant.grant_id : null;

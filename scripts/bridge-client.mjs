@@ -18,7 +18,7 @@ import https from 'node:https';
 import net from 'node:net';
 import crypto from 'node:crypto';
 
-const base = process.env.RCB_BRIDGE_URL || process.env.ZCODE_REMOTE_BRIDGE_URL || 'http://127.0.0.1:8877';
+const base = process.env.RCB_BRIDGE_URL || 'http://127.0.0.1:8877';
 const DEFAULT_MAX_CHARS = 12000;
 const DEFAULT_MAX_WAIT_SECONDS = 1800;
 const BOOLEAN_FLAGS = new Set(['full', 'quiet', 'verify', 'dry-run', 'no-resume', 'dir', 'proxy']);
@@ -890,7 +890,9 @@ async function main() {
     }
     process.exitCode = await waitJob({ jobId: created?.job_id, options, flags });
     if (flags.has('proxy')) {
-      process.stderr.write(`bridge: socks proxy still open on the remote loopback; run "proxy close${session ? ` --session ${session}` : ''}" when done.\n`);
+      let stillOpen = true;
+      try { stillOpen = Boolean((await request(withSession('/api/v1/agent/proxy', session)))?.enabled); } catch {}
+      if (stillOpen) process.stderr.write(`bridge: socks proxy still open on the remote loopback; run "proxy close${session ? ` --session ${session}` : ''}" when done.\n`);
     }
     return;
   }
