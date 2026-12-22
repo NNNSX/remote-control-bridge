@@ -17,6 +17,13 @@
     <button id="addHost" class="add-host" type="button">＋ 连接主机</button>
   </nav>
   <main class="cockpit" id="workspace">
+    <div id="bindBanner" class="bind-banner" hidden>
+      <div class="bind-banner-copy">
+        <strong>首次使用：需要授权此浏览器</strong>
+        <span>只需点一次「允许绑定」，之后重启服务或电脑都永久有效；无需复制任何令牌文件。</span>
+      </div>
+      <button id="bindBannerBtn" class="btn primary" type="button">一键授权本机浏览器</button>
+    </div>
     <div class="cockpit-heading">
       <div class="cockpit-title"><h1 id="hostTitle">尚未连接</h1><p id="hostMeta"></p></div>
       <div class="cockpit-actions">
@@ -35,11 +42,26 @@
   </main>
   <div id="drawerMask" class="drawer-mask"></div>
   <div id="cockpitTokenPrompt" class="drawer-mask token-prompt" hidden>
-    <div class="token-card" role="dialog" aria-modal="true" aria-label="绑定本机浏览器">
-      <h2 class="form-title">绑定本机浏览器</h2>
-      <p id="cockpitTokenHint" class="token-hint">首次使用需绑定本机浏览器：在项目目录的终端运行 node node/manage-services-node.mjs Token open，会自动打开已授权的页面；也可以直接粘贴 node-data/cockpit.token 文件的内容。绑定一次即可，之后重启服务、重启电脑都无需再做。</p>
-      <label>令牌<input id="cockpitTokenInput" type="password" autocomplete="off" spellcheck="false"></label>
-      <div class="commands"><button id="cockpitTokenSave" class="btn primary" type="button">保存并重试</button><button id="cockpitTokenCancel" class="btn ghost" type="button">取消</button></div>
+    <div class="token-card" role="dialog" aria-modal="true" aria-label="授权本机浏览器">
+      <h2 class="form-title">授权本机浏览器</h2>
+      <p id="cockpitTokenHint" class="token-hint">点击下方按钮，在弹出的系统确认窗口中点「允许绑定」即可自动完成授权（只需一次，重启后永久有效）。</p>
+      <div id="pairCodeBox" class="pair-code-box" hidden>
+        <span class="pair-code-label">核对码</span>
+        <strong id="pairCodeValue" class="pair-code-value">--- ---</strong>
+        <p id="pairCodeStatus" class="pair-code-status">正在等待确认…</p>
+      </div>
+      <div class="commands">
+        <button id="pairStartNative" class="btn primary" type="button">一键弹出系统窗口授权</button>
+        <button id="pairStartCode" class="btn secondary" type="button">仅用终端配对码</button>
+        <button id="cockpitTokenCancel" class="btn ghost" type="button">取消</button>
+      </div>
+      <details class="manual-token-details" id="manualTokenDetails">
+        <summary>高级：手动粘贴令牌（仅兜底用）</summary>
+        <div class="manual-token-body">
+          <label>令牌<input id="cockpitTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 node-data/cockpit.token 内容"></label>
+          <div class="commands"><button id="cockpitTokenSave" class="btn secondary" type="button">保存手动令牌</button></div>
+        </div>
+      </details>
     </div>
   </div>
   <aside id="connectDrawer" class="connect-drawer" aria-label="连接主机">

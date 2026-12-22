@@ -61,7 +61,7 @@ start-services.cmd        :: Agent 沙箱环境请用 SKILL.md 中的 WMI 启动
 
 `start-services.cmd` 在当前控制台里运行服务，这个控制台就是服务的锚——关掉窗口即停止桥（可以最小化，或者改用 SKILL.md 的 WMI 分离启动）。
 
-打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。第一次运行会自动完成浏览器绑定：交互式启动（`start-services.cmd`）会替你打开一个已授权的标签页；无头启动之后，运行一次 `node node\manage-services-node.mjs Token open`，同样弹出这个标签页（默认浏览器不是你常用的那个时，加 `--browser msedge` 这样的参数指定）。绑定跨重启、跨关机长期有效——除此之外没有任何要做的。想让所有浏览器解绑（比如把机器交给别人之前），运行 `node node\manage-services-node.mjs Token rotate`，之后浏览器用一次 `Token open` 重新绑定。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份加密副本（Windows 使用 DPAPI `CurrentUser`，Linux / macOS 使用 `0600` 本机密钥 + 机器标识/UID 绑定的 `AES-256-GCM`），掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
+打开 `http://127.0.0.1:8877`，首次使用只需点击页面顶部的 **「一键授权本机浏览器」**，在弹出的系统确认窗口（Windows 原生弹窗 / Linux `zenity` / macOS 系统对话框）中核对 6 位验证码并点 **「允许绑定」**，浏览器就会自动完成绑定，**全程无需找文件、无需复制粘贴令牌**。无桌面环境下，直接在终端运行 `rcb approve <6位核对码>`（或 `node node/manage-services-node.mjs Token open`）即可完成绑定。绑定跨重启、跨关机长期有效；想解绑所有浏览器时运行 `Token rotate` 即可。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份加密副本（Windows 使用 DPAPI `CurrentUser`，Linux / macOS 使用 `0600` 本机密钥 + 机器标识/UID 绑定的 `AES-256-GCM`），掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
 
 **无桌面 / 纯 SSH 终端方案**：如果在远程 SSH 里不方便打开浏览器，可以在交互终端运行 `node node/cockpit-cli.mjs`（或在 Linux/macOS 软链为 `rcb`）进入终端驾驶舱，支持隐蔽输入密码建连、TOFU 主机指纹确认、`rcb reconnect all` 一键重连全部已保存主机、切换 Agent 授权与查看 GPU 状态。该工具强制要求真实交互终端（TTY）且拒绝 `--password` 参数，严禁 Agent 或非交互脚本调用。
 
@@ -112,6 +112,6 @@ node-data/         不入库：会话密钥、授权、加密后的已存密码�
 
 ## 状态
 
-自 2026-08 起每天自用，做过 27 轮以上代码与安全审查（覆盖路由白名单、CSRF、Cookie 会话校验、SFTP 连接池、断点续传、SSRF 过滤和本机加密密码存储）。v1.2 新增 Linux / macOS 本机加密凭据库支持与无桌面 SSH 终端驾驶舱（`cockpit-cli.mjs`）。
+自 2026-08 起每天自用，做过 27 轮以上代码与安全审查（覆盖路由白名单、CSRF、Cookie 会话校验、SFTP 连接池、断点续传、SSRF 过滤和本机加密密码存储）。v1.2 新增 Linux / macOS 本机加密凭据库支持与无桌面 SSH 终端驾驶舱（`cockpit-cli.mjs`）；v1.2.1 新增系统原生弹窗一键浏览器授权与终端 6 位核对码配对（`rcb approve`），告别手动找文件复制令牌。
 
 许可证：MIT。

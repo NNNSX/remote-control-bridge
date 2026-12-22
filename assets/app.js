@@ -1,4 +1,4 @@
-const state = { session: null, activeSessionId: null, sessions: new Map(), switchEpoch: 0, hostStatus: null, monitorTimer: null, monitoringPaused: false, creds: [], vaultEnabled: false };
+const state = { session: null, activeSessionId: null, sessions: new Map(), switchEpoch: 0, hostStatus: null, monitorTimer: null, monitoringPaused: false, creds: [], vaultEnabled: false, cockpitBound: false, nativeApprovalAvailable: false };
 const $ = (selector) => document.querySelector(selector);
 const PROFILE_STORAGE_KEY = "remote-control-bridge.connection-profiles.v1";
 const ACTIVE_SESSION_STORAGE_KEY = "remote-control-bridge.active-session.v1";
@@ -31,18 +31,138 @@ function cockpitToken() {
   return memoryCockpitToken;
 }
 
-// One pending prompt at a time; the promise resolves with the saved token or null.
+function updateBindBanner() {
+  const banner = $("#bindBanner");
+  if (!banner) return;
+  banner.hidden = state.cockpitBound;
+  const btn = $("#bindBannerBtn");
+  if (btn) btn.textContent = state.nativeApprovalAvailable ? "一键授权本机浏览器" : "获取 6 位配对码授权";
+}
+
+// One pending prompt at a time; supports one-click OS native approval, 6-digit
+// terminal pairing (`rcb approve`), and collapsed manual token fallback.
 let cockpitTokenPrompt = null;
-function promptForCockpitToken() {
+let activePairRequestId = null;
+let pairPollTimer = null;
+
+function stopPairPolling({ cancelRemote = false } = {}) {
+  if (pairPollTimer) { clearTimeout(pairPollTimer); pairPollTimer = null; }
+  const pendingId = activePairRequestId;
+  activePairRequestId = null;
+  if (cancelRemote && pendingId) {
+    fetch("/api/v1/cockpit/pair/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: pendingId }),
+    }).catch(() => {});
+  }
+}
+
+function resetPairUi() {
+  $("#pairCodeBox").hidden = true;
+  $("#pairCodeValue").textContent = "--- ---";
+  $("#pairCodeStatus").textContent = "正在等待确认…";
+  $("#pairStartNative").hidden = !state.nativeApprovalAvailable;
+  $("#pairStartNative").disabled = false;
+  $("#pairStartCode").disabled = false;
+  $("#pairStartCode").className = state.nativeApprovalAvailable ? "btn secondary" : "btn primary";
+  $("#pairStartCode").textContent = state.nativeApprovalAvailable ? "仅用终端配对码" : "获取 6 位配对码";
+  const details = $("#manualTokenDetails");
+  if (details) details.open = false;
+}
+
+function adoptCockpitToken(token, noticeText = "✓ 本机浏览器授权完成（永久有效）") {
+  memoryCockpitToken = token;
+  try { localStorage.setItem(COCKPIT_TOKEN_STORAGE_KEY, token); } catch {}
+  state.cockpitBound = true;
+  updateBindBanner();
+  const pending = cockpitTokenPrompt;
+  if (pending) cockpitTokenFinished({ cancelRemote: false })?.resolve(token);
+  showNotice(noticeText);
+  void loadCredentials();
+}
+
+async function startBrowserPairing(method) {
+  stopPairPolling({ cancelRemote: true });
+  const effectiveMethod = method === "native" && state.nativeApprovalAvailable ? "native" : "code";
+  $("#pairStartNative").disabled = true;
+  $("#pairStartCode").disabled = true;
+  $("#pairCodeBox").hidden = false;
+  $("#pairCodeValue").textContent = "……";
+  $("#pairCodeStatus").textContent = effectiveMethod === "native" ? "正在呼出本机系统确认窗口…" : "正在生成配对码…";
+  try {
+    const res = await fetch("/api/v1/cockpit/pair/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: effectiveMethod }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data?.error || `授权启动失败 (${res.status})`);
+    activePairRequestId = data.request_id;
+    const compactCode = String(data.code || "").replace(/-/g, "");
+    $("#pairCodeValue").textContent = data.code || "--- ---";
+    if (data.dialog_state === "shown") {
+      $("#pairCodeStatus").textContent = `请在弹出的系统窗口中核对上方验证码并点「允许绑定」…（也可在终端运行 rcb approve ${compactCode}）`;
+    } else {
+      $("#pairCodeStatus").textContent = `请在 SSH 终端运行：rcb approve ${compactCode}（或打开 rcb 菜单按 p 批准）`;
+    }
+    const pollOnce = async () => {
+      const currentId = activePairRequestId;
+      if (!currentId) return;
+      try {
+        const pollRes = await fetch(`/api/v1/cockpit/pair/status?id=${encodeURIComponent(currentId)}`);
+        const pollData = await pollRes.json();
+        if (activePairRequestId !== currentId) return;
+        if (pollData.status === "approved" && pollData.token) {
+          stopPairPolling({ cancelRemote: false });
+          adoptCockpitToken(pollData.token);
+          return;
+        }
+        if (pollData.status === "denied") {
+          stopPairPolling({ cancelRemote: false });
+          $("#pairCodeStatus").textContent = "已拒绝本次授权请求，如需重试请稍候再点。";
+          $("#pairStartNative").disabled = false;
+          $("#pairStartCode").disabled = false;
+          return;
+        }
+        if (pollData.status === "expired") {
+          stopPairPolling({ cancelRemote: false });
+          $("#pairCodeStatus").textContent = "本次授权请求已超时，请点击按钮重新发起。";
+          $("#pairStartNative").disabled = false;
+          $("#pairStartCode").disabled = false;
+          return;
+        }
+        if (pollData.dialog_state === "unavailable") {
+          $("#pairCodeStatus").textContent = `未检测到本机桌面弹窗，请在终端运行：rcb approve ${compactCode}`;
+        }
+      } catch {}
+      if (activePairRequestId === currentId) {
+        pairPollTimer = setTimeout(pollOnce, 700);
+      }
+    };
+    pairPollTimer = setTimeout(pollOnce, 600);
+  } catch (error) {
+    $("#pairCodeStatus").textContent = error.message || "无法发起授权请求";
+    $("#pairStartNative").disabled = false;
+    $("#pairStartCode").disabled = false;
+  }
+}
+
+function promptForCockpitToken({ autoStart = false } = {}) {
   if (cockpitTokenPrompt) return cockpitTokenPrompt.promise;
+  resetPairUi();
+  $("#cockpitTokenHint").textContent = state.nativeApprovalAvailable
+    ? "点击下方按钮，在弹出的系统确认窗口中点「允许绑定」即可自动完成授权（只需一次，之后重启服务或电脑都无需再做）。"
+    : "当前服务运行在无桌面环境：点击获取 6 位配对码后，在 SSH 终端运行 rcb approve 即可完成授权（只需一次，永久有效）。";
   $("#cockpitTokenPrompt").hidden = false;
-  $("#cockpitTokenInput").focus();
   let resolveFn = null;
   const promise = new Promise((resolve) => { resolveFn = resolve; });
   cockpitTokenPrompt = { promise, resolve: resolveFn };
+  if (autoStart) void startBrowserPairing(state.nativeApprovalAvailable ? "native" : "code");
   return promise;
 }
-function cockpitTokenFinished() {
+function cockpitTokenFinished({ cancelRemote = true } = {}) {
+  stopPairPolling({ cancelRemote });
   const pending = cockpitTokenPrompt;
   cockpitTokenPrompt = null;
   $("#cockpitTokenPrompt").hidden = true;
@@ -50,14 +170,17 @@ function cockpitTokenFinished() {
   return pending;
 }
 
-// Cross-tab binding: the auto-open tab (or a `Token open` tab) writes localStorage;
+// Cross-tab binding: the auto-open tab (or a newly authorized tab) writes localStorage;
 // every other tab of the same browser hears the storage event, adopts the token, and
 // dissolves a pending prompt automatically — the user never sees it.
 window.addEventListener("storage", (event) => {
   if (event.key !== COCKPIT_TOKEN_STORAGE_KEY || !event.newValue || !/^[A-Za-z0-9_-]{32,128}$/.test(event.newValue)) return;
   memoryCockpitToken = event.newValue;
+  state.cockpitBound = true;
+  updateBindBanner();
   const pending = cockpitTokenPrompt;
-  if (pending) { cockpitTokenFinished()?.resolve(event.newValue); showNotice("本机绑定已完成，正在继续…"); }
+  if (pending) { cockpitTokenFinished({ cancelRemote: true })?.resolve(event.newValue); showNotice("本机绑定已完成，正在继续…"); }
+  void loadCredentials();
 });
 
 async function request(path, options, { tokenRetried = false } = {}) {
@@ -86,11 +209,12 @@ async function request(path, options, { tokenRetried = false } = {}) {
     // anything; then prompt once and transparently retry with the saved token
     // (retry only once so a wrong token or disabled storage cannot loop forever).
     if (body.code === "cockpit_token_required" && !tokenRetried) {
-      if (!sentToken) await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!sentToken) await new Promise((resolve) => setTimeout(resolve, 600));
       const current = cockpitToken();
       if (current && current !== sentToken) return request(path, options, { tokenRetried: true });
-      $("#cockpitTokenHint").textContent = "首次使用需绑定本机浏览器：在项目目录的终端运行 node node/manage-services-node.mjs Token open，会自动打开已授权的页面；也可以直接粘贴 node-data/cockpit.token 文件的内容。绑定一次即可，之后重启服务、重启电脑都无需再做。";
-      const saved = await promptForCockpitToken();
+      state.cockpitBound = false;
+      updateBindBanner();
+      const saved = await promptForCockpitToken({ autoStart: state.nativeApprovalAvailable });
       if (saved) return request(path, options, { tokenRetried: true });
     }
     const error = new Error(body.error || `Request failed (${response.status})`); error.payload = body; error.status = response.status; throw error;
@@ -638,6 +762,9 @@ async function init() {
       if ($("#authMethod").value === "key") { $("#authMethod").value = "password"; updateAuthMethod(); }
     }
     state.vaultEnabled = Boolean(health?.credential_vault_enabled);
+    state.cockpitBound = Boolean(health?.cockpit_bound);
+    state.nativeApprovalAvailable = Boolean(health?.native_approval_available);
+    updateBindBanner();
     const rememberLabel = $("#rememberPasswordLabel");
     if (rememberLabel) {
       if (health?.credential_vault_cipher === "windows-dpapi-current-user") rememberLabel.textContent = "记住密码（Windows DPAPI 本机加密，仅驾驶舱可重连）";
@@ -646,7 +773,7 @@ async function init() {
       else rememberLabel.textContent = "记住密码（本机加密存储，仅驾驶舱可重连）";
     }
     $("#rememberPasswordField").hidden = !state.vaultEnabled;
-    await loadCredentials();
+    if (state.cockpitBound) await loadCredentials();
     $("#health").textContent = "本地服务在线";
   }
   catch (error) { $("#health").textContent = `服务不可用：${error.message}`; }
@@ -657,15 +784,15 @@ async function init() {
 $("#connectForm").addEventListener("submit", connect); $("#authMethod").addEventListener("change", updateAuthMethod); $("#refresh").addEventListener("click", () => refresh({ manual: true })); $("#refreshInterval").addEventListener("change", updateRefreshSchedule); $("#pauseMonitoring").addEventListener("click", toggleMonitoringPause); $("#agentEnabled").addEventListener("change", toggleAgent); $("#disconnect").addEventListener("click", () => disconnect()); $("#addHost").addEventListener("click", () => setDrawerOpen(true)); $("#closeDrawer").addEventListener("click", () => setDrawerOpen(false)); $("#drawerMask").addEventListener("click", () => setDrawerOpen(false)); document.addEventListener("keydown", (event) => { if (event.key !== "Escape") return; if (cockpitTokenPrompt) { cockpitTokenFinished()?.resolve(null); } else setDrawerOpen(false); }); $("#sessionList").addEventListener("click", (event) => { const disconnectButton = event.target.closest("[data-session-disconnect]"); if (disconnectButton) { disconnect(disconnectButton.dataset.sessionDisconnect); return; } const item = event.target.closest("[data-session-switch]"); if (item) switchSession(item.dataset.sessionSwitch); }); $("#sessionList").addEventListener("keydown", (event) => { if (!["Enter", " "].includes(event.key)) return; if (event.target.closest("[data-session-disconnect]")) return; const item = event.target.closest("[data-session-switch]"); if (item) { event.preventDefault(); switchSession(item.dataset.sessionSwitch); } }); $("#savedProfile").addEventListener("change", applyProfile); $("#deleteProfile").addEventListener("click", deleteProfile);
 for (const field of ["host", "port", "username"]) $("#" + field).addEventListener("input", updateSavedPasswordUi);
 $("#forgetSavedPassword").addEventListener("click", () => { const key = credentialKey($("#host").value.trim(), Number($("#port").value || 22), $("#username").value.trim()); if (key && window.confirm("删除该主机已保存的加密密码？删除后需重新输入密码。")) void forgetCredential(key); });
+$("#bindBannerBtn").addEventListener("click", () => { void promptForCockpitToken({ autoStart: true }); });
+$("#pairStartNative").addEventListener("click", () => { void startBrowserPairing("native"); });
+$("#pairStartCode").addEventListener("click", () => { void startBrowserPairing("code"); });
 $("#cockpitTokenSave").addEventListener("click", () => {
   const value = $("#cockpitTokenInput").value.trim();
-  if (!/^[A-Za-z0-9_-]{32,128}$/.test(value)) { $("#cockpitTokenHint").textContent = "令牌格式不正确：请先运行 Token open 自动绑定，或粘贴 node-data/cockpit.token 文件的完整内容。"; return; }
-  memoryCockpitToken = value;
-  try { localStorage.setItem(COCKPIT_TOKEN_STORAGE_KEY, value); } catch {}
-  cockpitTokenFinished()?.resolve(value);
-  showNotice("驾驶舱令牌已保存");
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(value)) { $("#cockpitTokenHint").textContent = "手动令牌格式不正确：请粘贴 node-data/cockpit.token 的完整内容，或直接使用上方的一键授权按钮。"; return; }
+  adoptCockpitToken(value, "驾驶舱令牌已保存");
 });
-$("#cockpitTokenCancel").addEventListener("click", () => { cockpitTokenFinished()?.resolve(null); });
+$("#cockpitTokenCancel").addEventListener("click", () => { cockpitTokenFinished({ cancelRemote: true })?.resolve(null); });
 $("#cockpitTokenInput").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); $("#cockpitTokenSave").click(); } });
 $("#savedHosts").addEventListener("click", (event) => {
   const forget = event.target.closest("[data-forget-cred]");

@@ -24,6 +24,7 @@ import { authorizeTusRequest } from "./lib/tus-request.mjs";
 import { handleSocksConnection } from "./lib/socks-proxy.mjs";
 import { sftpReadPipelined, sftpWritePipelined } from "./lib/sftp-pipelined.mjs";
 import { createCredentialVault } from "./lib/credential-vault.mjs";
+import { createCockpitPairing } from "./lib/cockpit-pairing.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const options = {};
@@ -126,6 +127,7 @@ if (persistentTasksEnabled) {
 const sessions = new Map();
 const pendingHostKeys = new Map();
 const credentialVault = createCredentialVault(dataDir);
+const cockpitPairing = createCockpitPairing();
 // One in-flight connect per saved-credential target: double-clicked reconnect
 // chips must not spawn duplicate SSH sessions.
 const connectingKeys = new Set();
@@ -1217,8 +1219,11 @@ const server = http.createServer(async (request, response) => {
       const credentialSensitive = request.method === "POST" && url.pathname === "/api/v1/sessions"
         || url.pathname.startsWith("/api/v1/credentials")
         || url.pathname === "/api/v1/host-keys/trust";
+      const pairingRoute = url.pathname === "/api/v1/cockpit/pair/start"
+        || url.pathname === "/api/v1/cockpit/pair/status"
+        || url.pathname === "/api/v1/cockpit/pair/cancel";
       const needsOrigin = request.method !== "GET" && request.method !== "HEAD";
-      if (credentialSensitive && ((needsOrigin && !origin) || fetchSite !== "same-origin")) return json(response, 403, { error: "browser session required for credential operations" });
+      if ((credentialSensitive || pairingRoute) && ((needsOrigin && !origin) || fetchSite !== "same-origin")) return json(response, 403, { error: "browser session required for credential operations" });
       // Origin/Sec-Fetch-Site are forgeable by non-browser clients, so the
       // credential/session-creation routes additionally require the cockpit token
       // (node-data/cockpit.token, profile-protected): other local processes and
@@ -1231,7 +1236,7 @@ const server = http.createServer(async (request, response) => {
       // the key-free public entry, so session-scoped mutations must additionally
       // present the browser recovery cookie that maps to the target session.
       request._rcbViaPublicApi = true;
-      if (request.method === "GET" && url.pathname === "/api/v1/health") return json(response, 200, { ok: true, mode: "remote-control-bridge", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled, credential_vault_cipher: credentialVault.cipher });
+      if (request.method === "GET" && url.pathname === "/api/v1/health") return json(response, 200, { ok: true, mode: "remote-control-bridge", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled, credential_vault_cipher: credentialVault.cipher, cockpit_bound: await cockpitTokenValid(request, url), native_approval_available: cockpitPairing.nativeDialogAvailable });
       // tus must see the ORIGINAL request.url (its path matches the public route now).
       if (url.pathname === "/api/v1/transfers" || url.pathname.startsWith("/api/v1/transfers/")) {
         if (!tusEnabled) return json(response, 404, { error: "transfers are disabled" });
@@ -1248,6 +1253,9 @@ const server = http.createServer(async (request, response) => {
       // local process could drive an Agent-unauthorized host by its listed session id.
       const allowed = request.method === "POST" && url.pathname === "/internal/v1/sessions"
         || url.pathname === "/internal/v1/sessions/recover" || url.pathname === "/internal/v1/host-keys/trust"
+        || request.method === "POST" && url.pathname === "/internal/v1/cockpit/pair/start"
+        || request.method === "GET" && url.pathname === "/internal/v1/cockpit/pair/status"
+        || request.method === "POST" && url.pathname === "/internal/v1/cockpit/pair/cancel"
         || request.method === "GET" && url.pathname === "/internal/v1/credentials"
         || request.method === "DELETE" && /^\/internal\/v1\/credentials\/[^/]+$/.test(url.pathname)
         || url.pathname.startsWith("/internal/v1/agent/")
@@ -1264,8 +1272,14 @@ const server = http.createServer(async (request, response) => {
     return json(response, Number(error?.status_code) || 400, { error: error instanceof Error ? error.message : "session-daemon error", ...(error?.code ? { code: error.code } : {}) });
   }
   try {
-    if (request.method === "GET" && url.pathname === "/internal/v1/health") return json(response, 200, { ok: true, mode: "ssh-session-daemon", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled, credential_vault_cipher: credentialVault.cipher });
+    if (request.method === "GET" && url.pathname === "/internal/v1/health") return json(response, 200, { ok: true, mode: "ssh-session-daemon", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled, credential_vault_cipher: credentialVault.cipher, native_approval_available: cockpitPairing.nativeDialogAvailable });
     if (request.method === "GET" && url.pathname === "/internal/v1/sessions") return json(response, 200, { sessions: [...sessions.values()].map((session) => sessionInfo(session)) });
+    if (request.method === "POST" && url.pathname === "/internal/v1/cockpit/pair/start") { const body = await readBody(request); return json(response, 201, cockpitPairing.start({ method: body?.method === "code" ? "code" : "native" })); }
+    if (request.method === "GET" && url.pathname === "/internal/v1/cockpit/pair/status") { await refreshCockpitToken(); return json(response, 200, cockpitPairing.poll(url.searchParams.get("id") || "", () => cockpitToken)); }
+    if (request.method === "POST" && url.pathname === "/internal/v1/cockpit/pair/cancel") { const body = await readBody(request); return json(response, 200, cockpitPairing.cancel(body?.request_id || "")); }
+    if (request.method === "GET" && url.pathname === "/internal/v1/cockpit/pair/pending") return json(response, 200, { pending: cockpitPairing.getPendingSummary() });
+    if (request.method === "POST" && url.pathname === "/internal/v1/cockpit/pair/approve") { const body = await readBody(request); return json(response, 200, cockpitPairing.approveByCode(body?.code)); }
+    if (request.method === "POST" && url.pathname === "/internal/v1/cockpit/pair/deny") { const body = await readBody(request); return json(response, 200, cockpitPairing.denyByCode(body?.code)); }
     // Saved-credential metadata only: blobs never leave the vault file.
     if (request.method === "GET" && url.pathname === "/internal/v1/credentials") return json(response, 200, { available: credentialVault.enabled, credentials: await credentialVault.list() });
     const credentialDeleteMatch = url.pathname.match(/^\/internal\/v1\/credentials\/(.+)$/);

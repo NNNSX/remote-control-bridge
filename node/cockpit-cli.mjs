@@ -177,6 +177,8 @@ function usageText() {
   rcb status [target]                   查看远端主机 CPU / 内存 / 磁盘 / GPU 状态
   rcb disconnect <target|all>           断开指定会话或全部会话
   rcb forget <target>                   删除已保存的加密密码
+  rcb approve [6位核对码]               批准浏览器的本机授权绑定请求
+  rcb deny                              拒绝当前等待中的浏览器绑定请求
 
 全局选项:
   --port <n>                            远程桥端口（默认 8877）
@@ -375,10 +377,15 @@ function createInternalClient({ port, dataDir }) {
         throw error;
       }
     }
+    let pendingPair = null;
+    try {
+      const { data } = await request("GET", "/internal/v1/cockpit/pair/pending", undefined, { timeoutMs: 5000 });
+      pendingPair = data?.pending || null;
+    } catch {}
     const credentials = Array.isArray(credRes?.credentials) ? credRes.credentials : [];
     const liveKeys = new Set(sessions.map((s) => credentialKey(s.host, s.port, s.username)));
     const offlineCredentials = credentials.filter((c) => !liveKeys.has(c.key));
-    return { health, sessions, credentials, offlineCredentials, partialSessions };
+    return { health, sessions, credentials, offlineCredentials, partialSessions, pendingPair };
   }
 
   return { request, fetchState };
@@ -422,7 +429,10 @@ function printSummary(state, port) {
       console.log(`  ${i + 1}) ${c.username}@${c.host}:${c.port}  (上次使用: ${formatLocalTime(c.last_used_at)})`);
     });
   }
-  console.log("");
+  if (state.pendingPair) {
+    console.log(`! 有待批准的浏览器授权请求：核对码 ${state.pendingPair.code}（按 [p] 或运行 rcb approve 立即批准）`);
+    console.log("");
+  }
 }
 
 function printHostStatus(data) {
@@ -647,6 +657,31 @@ async function actionForget(client, state, query = null) {
   console.log(`✓ 已删除 ${cred.username}@${cred.host}:${cred.port} 的加密密码。`);
 }
 
+async function actionApprovePair(client, state, codeArg = null) {
+  let code = codeArg;
+  if (!code) {
+    const pending = state.pendingPair;
+    if (!pending) {
+      console.log("当前没有等待批准的浏览器授权请求（请先在浏览器点击「一键授权」或「获取配对码」）。");
+      return;
+    }
+    const ok = await promptYesNo(`检测到浏览器授权请求，核对码为 [${pending.code}]，确认批准？`, false);
+    if (!ok) {
+      await client.request("POST", "/internal/v1/cockpit/pair/deny", { code: pending.code }, { timeoutMs: 8000 });
+      console.log(`✓ 已拒绝浏览器授权请求（${pending.code}）。`);
+      return;
+    }
+    code = pending.code;
+  }
+  const { data } = await client.request("POST", "/internal/v1/cockpit/pair/approve", { code }, { timeoutMs: 8000 });
+  console.log(`✓ 已批准浏览器授权请求（${data.code}），浏览器页面将自动完成绑定。`);
+}
+
+async function actionDenyPair(client) {
+  const { data } = await client.request("POST", "/internal/v1/cockpit/pair/deny", {}, { timeoutMs: 8000 });
+  console.log(`✓ 已拒绝浏览器授权请求（${data.code}）。`);
+}
+
 async function runInteractiveMenu(client, port) {
   while (true) {
     const state = await client.fetchState();
@@ -654,7 +689,7 @@ async function runInteractiveMenu(client, port) {
     console.log("操作菜单:");
     console.log("  [c] 连接新主机          [r] 重连已保存主机     [R] 一键重连全部离线主机");
     console.log("  [a] 切换 Agent 授权     [s] 查看主机 GPU/状态  [d] 断开会话");
-    console.log("  [f] 忘记已保存密码      [l] 刷新列表           [q] 退出");
+    console.log("  [f] 忘记已保存密码      [p] 批准浏览器授权     [l] 刷新列表    [q] 退出");
     let choice;
     try {
       choice = await promptLine("\n请输入操作字母");
@@ -675,6 +710,7 @@ async function runInteractiveMenu(client, port) {
       else if (choice === "s" || choice === "S") await actionStatus(client, state, null);
       else if (choice === "d" || choice === "D") await actionDisconnect(client, state, null);
       else if (choice === "f" || choice === "F") await actionForget(client, state, null);
+      else if (choice === "p" || choice === "P") await actionApprovePair(client, state, null);
       else console.log(`未知操作：${choice}`);
     } catch (error) {
       if (error?.code === "user_cancelled") console.log("已取消当前操作。");
@@ -756,6 +792,14 @@ async function main() {
   if (command === "forget") {
     if (!args[0]) { console.error("用法: rcb forget <user@host[:port]>"); process.exit(2); }
     await actionForget(client, state, args[0]);
+    return;
+  }
+  if (command === "approve") {
+    await actionApprovePair(client, state, args[0] || null);
+    return;
+  }
+  if (command === "deny") {
+    await actionDenyPair(client);
     return;
   }
 
