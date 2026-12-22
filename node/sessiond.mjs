@@ -1231,7 +1231,7 @@ const server = http.createServer(async (request, response) => {
       // the key-free public entry, so session-scoped mutations must additionally
       // present the browser recovery cookie that maps to the target session.
       request._rcbViaPublicApi = true;
-      if (request.method === "GET" && url.pathname === "/api/v1/health") return json(response, 200, { ok: true, mode: "remote-control-bridge", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled });
+      if (request.method === "GET" && url.pathname === "/api/v1/health") return json(response, 200, { ok: true, mode: "remote-control-bridge", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled, credential_vault_cipher: credentialVault.cipher });
       // tus must see the ORIGINAL request.url (its path matches the public route now).
       if (url.pathname === "/api/v1/transfers" || url.pathname.startsWith("/api/v1/transfers/")) {
         if (!tusEnabled) return json(response, 404, { error: "transfers are disabled" });
@@ -1264,7 +1264,8 @@ const server = http.createServer(async (request, response) => {
     return json(response, Number(error?.status_code) || 400, { error: error instanceof Error ? error.message : "session-daemon error", ...(error?.code ? { code: error.code } : {}) });
   }
   try {
-    if (request.method === "GET" && url.pathname === "/internal/v1/health") return json(response, 200, { ok: true, mode: "ssh-session-daemon", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled });
+    if (request.method === "GET" && url.pathname === "/internal/v1/health") return json(response, 200, { ok: true, mode: "ssh-session-daemon", sessions: sessions.size, persistent_tasks_enabled: persistentTasksEnabled, remote_task_deletion_enabled: remoteTaskDeletionEnabled, ssh_key_auth_enabled: sshKeyAuthEnabled, credential_vault_enabled: credentialVault.enabled, credential_vault_cipher: credentialVault.cipher });
+    if (request.method === "GET" && url.pathname === "/internal/v1/sessions") return json(response, 200, { sessions: [...sessions.values()].map((session) => sessionInfo(session)) });
     // Saved-credential metadata only: blobs never leave the vault file.
     if (request.method === "GET" && url.pathname === "/internal/v1/credentials") return json(response, 200, { available: credentialVault.enabled, credentials: await credentialVault.list() });
     const credentialDeleteMatch = url.pathname.match(/^\/internal\/v1\/credentials\/(.+)$/);

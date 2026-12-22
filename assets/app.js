@@ -638,6 +638,13 @@ async function init() {
       if ($("#authMethod").value === "key") { $("#authMethod").value = "password"; updateAuthMethod(); }
     }
     state.vaultEnabled = Boolean(health?.credential_vault_enabled);
+    const rememberLabel = $("#rememberPasswordLabel");
+    if (rememberLabel) {
+      if (health?.credential_vault_cipher === "windows-dpapi-current-user") rememberLabel.textContent = "记住密码（Windows DPAPI 本机加密，仅驾驶舱可重连）";
+      else if (health?.credential_vault_cipher === "linux-aes256gcm-local-key") rememberLabel.textContent = "记住密码（Linux AES-256-GCM 本机密钥加密，仅驾驶舱可重连）";
+      else if (health?.credential_vault_cipher === "macos-aes256gcm-local-key") rememberLabel.textContent = "记住密码（macOS AES-256-GCM 本机密钥加密，仅驾驶舱可重连）";
+      else rememberLabel.textContent = "记住密码（本机加密存储，仅驾驶舱可重连）";
+    }
     $("#rememberPasswordField").hidden = !state.vaultEnabled;
     await loadCredentials();
     $("#health").textContent = "本地服务在线";

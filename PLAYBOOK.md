@@ -49,7 +49,7 @@ Hard limits at a glance (2026-12-08):
 - Approval matrix:
   - **Just do it**: read-only queries (status/ls/tail/preview/run of read-only commands), `--dry-run`, `proxy status`, `proxy close`, WMI start when `status` already confirms `stopped`.
   - **Explain impact, get approval first**: uploads/downloads that write remote/local data, overwriting existing files, `proxy open` / `run --proxy` / `submit --proxy` (opens an unauthenticated SOCKS listener on the remote loopback — close it right after), service stop/restart, remote packing/cleanup, stopping training processes.
-  - **Never**: direct `ssh`/`scp`/`sftp`, hand-written HTTP bypassing the client, reading or listing anything under `node-data/`, killing processes by name substring, calling `/api/v1/credentials*` or initiating saved-password reconnects (reconnect is user-browser-only; the agent never sees or triggers stored credentials).
+  - **Never**: direct `ssh`/`scp`/`sftp`, hand-written HTTP bypassing the client, reading or listing anything under `node-data/`, killing processes by name substring, invoking `node/cockpit-cli.mjs` / `rcb`, calling `/api/v1/credentials*` or initiating saved-password reconnects (reconnect is human-cockpit-only via browser or interactive TTY; the agent never sees or triggers stored credentials).
 
 ## 5. Symptom → Cause → Fix
 

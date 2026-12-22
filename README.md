@@ -14,7 +14,7 @@ What it covers:
 - Transfers large files and directories over pipelined, resumable SFTP (~6 MB/s upload on 30–50 ms links, with optional SHA-256 verify and no HTTP timeouts).
 - Lets offline servers borrow your internet for `pip install`, `git push`, or logins via a single `--proxy` flag.
 - Keeps command output compact and exit codes predictable so noisy remote logs don't choke agent terminals.
-- Optionally saves encrypted passwords via Windows DPAPI so you can reconnect dropped or restarted hosts in one click from the browser.
+- Optionally saves encrypted passwords locally (Windows DPAPI; Linux/macOS AES-256-GCM local key) so you can reconnect dropped or restarted hosts in one click from the browser.
 - Enforces path rules, session cookies, and per-host grants on the server side (audited over 27+ review rounds, with honest security limits documented below).
 
 ## Architecture
@@ -61,7 +61,9 @@ start-services.cmd        :: or the WMI pattern in SKILL.md for agent sandboxes
 
 `start-services.cmd` runs the service in that console; the console is the service's anchor — closing the window stops the bridge (keep it minimized, or use the WMI pattern for a detached start).
 
-Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. The very first run binds this browser by itself: an interactive start (`start-services.cmd`) opens an already-authenticated tab for you; after a headless start, run `node node\manage-services-node.mjs Token open` once and it pops the same tab (add `--browser msedge` — or `chrome`, `firefox` — if your default browser is not the one you actually use). The binding persists across restarts and reboots — there is nothing else to do, ever. To un-bind all browsers (e.g. before handing the machine to someone else), run `node node\manage-services-node.mjs Token rotate`; browsers re-bind with a single `Token open`. Passwords are never saved in plaintext. If you check "Remember password" (off by default), a Windows DPAPI (CurrentUser) encrypted copy is stored locally so you can reconnect in one click after a drop or restart; leave it unchecked if you prefer re-entering passwords on restart.
+Open `http://127.0.0.1:8877`, add a host, and enter the SSH password in the browser. The very first run binds this browser by itself: an interactive start (`start-services.cmd`) opens an already-authenticated tab for you; after a headless start, run `node node\manage-services-node.mjs Token open` once and it pops the same tab (add `--browser msedge` — or `chrome`, `firefox` — if your default browser is not the one you actually use). The binding persists across restarts and reboots — there is nothing else to do, ever. To un-bind all browsers (e.g. before handing the machine to someone else), run `node node\manage-services-node.mjs Token rotate`; browsers re-bind with a single `Token open`. Passwords are never saved in plaintext. If you check "Remember password" (off by default), an encrypted copy is stored locally (Windows DPAPI `CurrentUser` on Windows; `AES-256-GCM` + `HKDF-SHA256` with a `0600` local key bound to machine ID and UID on Linux/macOS) so you can reconnect in one click after a drop or restart; leave it unchecked if you prefer re-entering passwords on restart.
+
+**Headless / SSH Terminal Cockpit**: when no desktop browser is available over SSH, run `node node/cockpit-cli.mjs` (or symlink it as `rcb`) in an interactive terminal to connect with hidden password input & TOFU fingerprint checks, reconnect all saved hosts (`rcb reconnect all`), toggle Agent authorization, and inspect GPU status. It enforces a real interactive TTY, rejects `--password` CLI arguments, and must never be invoked by agents or non-interactive scripts.
 
 Then drive everything through the bundled client:
 
@@ -77,7 +79,7 @@ Exit codes: `0` success · `1` failure (read stdout JSON) · `2` usage error · 
 
 ## Security model
 
-- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are DPAPI-encrypted (`CurrentUser`) at rest in `node-data/credentials.v1.json` and used only when you reconnect from the browser cockpit — never exposed to the bundled client or the agent API. Password reconnect, session creation, and credential management additionally require the cockpit token (`node-data/cockpit.token`, stored inside your user profile), so other local processes and other Windows users cannot trigger them even with forged browser headers. Two honest limits: malware running as the same Windows user can read both the token and the service key (and is out of scope — it already owns the machine), and everything else on the public API (status polling, agent routes) is reachable by any local process by design.
+- Loopback-only bind; no credentials in the repo or on disk except `node-data/` (git-ignored, machine-local). Opt-in saved passwords are encrypted at rest in `node-data/credentials.v1.json` (Windows DPAPI `CurrentUser` on Windows; `AES-256-GCM` + `HKDF-SHA256` with `0600` `node-data/credential_vault.key` bound to machine ID, UID, and target on Linux/macOS) and used only when you reconnect from the browser cockpit — never exposed to the bundled client or the agent API. Password reconnect, session creation, and credential management additionally require the cockpit token (`node-data/cockpit.token`, stored inside your user profile), so other local processes and other OS users cannot trigger them even with forged browser headers. Two honest limits: malware running as the same OS user can read both the token and the service/vault keys (and is out of scope — it already owns the machine), and everything else on the public API (status polling, agent routes) is reachable by any local process by design.
 - The agent can only act through the client and only on hosts where the user enabled the agent toggle.
 - Remote paths are validated (`safeRelative`): no `..`, no backslashes, no `.ssh`/`.git`/`.env*`, no NUL. Relative paths anchor at `$HOME`; POSIX absolute paths pass through.
 - Session-scoped mutations arriving over the key-free public API (Agent toggle, session close) additionally require the browser's `HttpOnly` recovery cookie for that session — a local process cannot flip the Agent switch on a host the user never enabled it for, and agent-disabled hosts are absent from the session listing.
@@ -98,18 +100,18 @@ Both were written as living operational documents — absolute paths appear as `
 
 ```
 assets/            cockpit UI (vanilla JS/CSS, no framework)
-node/              the service: sessiond.mjs + lib/ (auth, control plane, SFTP pool,
-                   pipelined engine, tus store, socks proxy, DPAPI credential vault,
-                   task services)
+node/              the service: sessiond.mjs + cockpit-cli.mjs (terminal cockpit) +
+                   lib/ (auth, control plane, SFTP pool, pipelined engine, tus store,
+                   socks proxy, encrypted credential vault, task services)
 scripts/           bridge-client.mjs — the only client agents should use
 start-services.cmd idempotent interactive start
 SKILL.md           agent-facing skill manifest
 PLAYBOOK.md        agent-facing usage strategy
-node-data/         NOT in the repo: session keys, grants, DPAPI-encrypted saved passwords, logs (machine-local only)
+node-data/         NOT in the repo: session keys, grants, encrypted saved passwords, logs (machine-local only)
 ```
 
 ## Status
 
-Used daily since 2026-08 and reviewed across 27+ audit rounds (route whitelist, CSRF, recovery-cookie guards, SFTP pooling, transfer resume, SSRF filter, and DPAPI storage). The current cockpit, pipelined transfers, batch sync, SOCKS reverse proxy, and saved-password reconnect shipped 2026-12-07/08.
+Used daily since 2026-08 and reviewed across 27+ audit rounds (route whitelist, CSRF, recovery-cookie guards, SFTP pooling, transfer resume, SSRF filter, and encrypted credential storage). v1.2 adds Linux / macOS local encrypted credential vault support and the headless SSH terminal cockpit (`cockpit-cli.mjs`).
 
 License: MIT.

@@ -14,7 +14,7 @@
 - 传大文件和目录默认支持并发流水线和断点续传（30–50 ms 链路上上传约 6 MB/s，可选 SHA-256 校验，长传输不会超时断开）。
 - 离线服务器加一个 `--proxy` 参数就能借用本机网络跑 `pip install`、`git push` 或账号登录。
 - 命令输出默认做头尾截断、退出码规范，不会因为远端刷屏把代理终端卡死。
-- Windows 上可以按需开启 DPAPI 记住密码，服务重启或网络断线后在网页里点一下就能重连。
+- Windows / Linux / macOS 均可按需开启本机加密记住密码（Windows 用 DPAPI，Linux / macOS 用 AES-256-GCM 本机密钥），服务重启或网络断线后在网页里点一下就能重连。
 - 路径限制、Cookie 校验和逐主机授权都由服务端强制拦截，而不是靠提示词约束；代码做过 27 轮以上安全审查，能防什么、防不了什么都在下面写清楚了。
 
 ## 架构
@@ -61,7 +61,9 @@ start-services.cmd        :: Agent 沙箱环境请用 SKILL.md 中的 WMI 启动
 
 `start-services.cmd` 在当前控制台里运行服务，这个控制台就是服务的锚——关掉窗口即停止桥（可以最小化，或者改用 SKILL.md 的 WMI 分离启动）。
 
-打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。第一次运行会自动完成浏览器绑定：交互式启动（`start-services.cmd`）会替你打开一个已授权的标签页；无头启动之后，运行一次 `node node\manage-services-node.mjs Token open`，同样弹出这个标签页（默认浏览器不是你常用的那个时，加 `--browser msedge` 这样的参数指定）。绑定跨重启、跨关机长期有效——除此之外没有任何要做的。想让所有浏览器解绑（比如把机器交给别人之前），运行 `node node\manage-services-node.mjs Token rotate`，之后浏览器用一次 `Token open` 重新绑定。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份 Windows DPAPI（CurrentUser）加密副本，掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
+打开 `http://127.0.0.1:8877`，添加主机并在浏览器中输入 SSH 密码。第一次运行会自动完成浏览器绑定：交互式启动（`start-services.cmd`）会替你打开一个已授权的标签页；无头启动之后，运行一次 `node node\manage-services-node.mjs Token open`，同样弹出这个标签页（默认浏览器不是你常用的那个时，加 `--browser msedge` 这样的参数指定）。绑定跨重启、跨关机长期有效——除此之外没有任何要做的。想让所有浏览器解绑（比如把机器交给别人之前），运行 `node node\manage-services-node.mjs Token rotate`，之后浏览器用一次 `Token open` 重新绑定。密码不会以明文保存；如果勾选「记住密码」（默认不勾选），连接成功后会在本机存一份加密副本（Windows 使用 DPAPI `CurrentUser`，Linux / macOS 使用 `0600` 本机密钥 + 机器标识/UID 绑定的 `AES-256-GCM`），掉线或重启后在网页里点一下就能重连，不勾选则重启后重新输入。
+
+**无桌面 / 纯 SSH 终端方案**：如果在远程 SSH 里不方便打开浏览器，可以在交互终端运行 `node node/cockpit-cli.mjs`（或在 Linux/macOS 软链为 `rcb`）进入终端驾驶舱，支持隐蔽输入密码建连、TOFU 主机指纹确认、`rcb reconnect all` 一键重连全部已保存主机、切换 Agent 授权与查看 GPU 状态。该工具强制要求真实交互终端（TTY）且拒绝 `--password` 参数，严禁 Agent 或非交互脚本调用。
 
 然后通过内置客户端执行一切操作：
 
@@ -77,7 +79,7 @@ node scripts/bridge-client.mjs download --dir --remote /data0/runs/out --local .
 
 ## 安全模型
 
-- 仅绑定回环地址；仓库与本机磁盘上除 `node-data/`（git 忽略、仅限本机）外不含任何凭据。可选保存的密码以 DPAPI（`CurrentUser`）加密存放在 `node-data/credentials.v1.json`，仅在你通过驾驶舱重连时由服务端解密使用，内置客户端和 Agent API 永远接触不到。密码重连、建连和凭据管理还要求驾驶舱令牌（`node-data/cockpit.token`，存放在你的用户目录内），其他本地进程和其他 Windows 用户即使伪造浏览器请求头也无法触发。两点如实说明：以同一 Windows 用户身份运行的恶意程序能同时读到令牌和服务密钥（这类程序本已完全控制你的账户，不在防御范围）；公开 API 的其余部分（状态轮询、Agent 路由）按设计对本机所有进程开放。
+- 仅绑定回环地址；仓库与本机磁盘上除 `node-data/`（git 忽略、仅限本机）外不含任何凭据。可选保存的密码经本机加密（Windows 使用 DPAPI `CurrentUser`，Linux / macOS 使用 `0600` `node-data/credential_vault.key` + 机器标识/UID/目标主机绑定的 `AES-256-GCM`）存放在 `node-data/credentials.v1.json`，仅在你通过驾驶舱重连时由服务端解密使用，内置客户端和 Agent API 永远接触不到。密码重连、建连和凭据管理还要求驾驶舱令牌（`node-data/cockpit.token`，存放在你的用户目录内），其他本地进程和其他系统用户即使伪造浏览器请求头也无法触发。两点如实说明：以同一系统用户身份运行的恶意程序能同时读到令牌和本机密钥（这类程序本已完全控制你的账户，不在防御范围）；公开 API 的其余部分（状态轮询、Agent 路由）按设计对本机所有进程开放。
 - 代理只能通过客户端行动，且只能在用户开启 Agent 开关的主机上行动。
 - 远端路径经校验（`safeRelative`）：禁止 `..`、反斜杠、`.ssh`/`.git`/`.env*`、NUL。相对路径锚定 `$HOME`；POSIX 绝对路径直接透传。
 - 经免密公共 API 到达的会话级变更（Agent 开关、关闭会话）额外要求该会话的浏览器 `HttpOnly` 恢复 Cookie——本地进程无法对用户从未授权的主机翻转 Agent 开关，未授权主机也不会出现在会话列表中。
@@ -98,18 +100,18 @@ node scripts/bridge-client.mjs download --dir --remote /data0/runs/out --local .
 
 ```
 assets/            驾驶舱 UI（原生 JS/CSS，无框架）
-node/              服务本体：sessiond.mjs + lib/（认证、控制面、SFTP 池、
-                   流水线引擎、tus 存储、SOCKS 代理、DPAPI 密码存储、
-                   任务服务）
+node/              服务本体：sessiond.mjs + cockpit-cli.mjs（终端驾驶舱）+
+                   lib/（认证、控制面、SFTP 池、流水线引擎、tus 存储、SOCKS 代理、
+                   本机加密密码存储、任务服务）
 scripts/           bridge-client.mjs —— 代理应使用的唯一客户端
 start-services.cmd 幂等的交互式启动脚本
 SKILL.md           面向代理的技能清单
 PLAYBOOK.md        面向代理的使用策略
-node-data/         不入库：会话密钥、授权、DPAPI 加密的已存密码、日志（仅限本机）
+node-data/         不入库：会话密钥、授权、加密后的已存密码、日志（仅限本机）
 ```
 
 ## 状态
 
-自 2026-08 起每天自用，做过 27 轮以上代码与安全审查（覆盖路由白名单、CSRF、Cookie 会话校验、SFTP 连接池、断点续传、SSRF 过滤和 DPAPI 密码存储）。驾驶舱页面、流水线续传、批量同步、SOCKS 反向代理与记住密码一键重连于 2026-12-07/08 上线。
+自 2026-08 起每天自用，做过 27 轮以上代码与安全审查（覆盖路由白名单、CSRF、Cookie 会话校验、SFTP 连接池、断点续传、SSRF 过滤和本机加密密码存储）。v1.2 新增 Linux / macOS 本机加密凭据库支持与无桌面 SSH 终端驾驶舱（`cockpit-cli.mjs`）。
 
 许可证：MIT。
